@@ -1,0 +1,6 @@
+{
+  "name": "VectorForge — Deterministic Image-to-SVG Engine",
+  "description": "Deterministic 3-stage CNC Image-to-SVG centerline reconstruction workbench and Python engine powered by OpenCV, scikit-image, and Pillow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
