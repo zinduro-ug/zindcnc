@@ -1003,96 +1003,36 @@ export function detectTextRegionsInUnits(params: {
     const coreCharCount = coreCluster.reduce((s, c) => s + c.touchingSplits, 0);
     if (coreCharCount < 3) continue;
 
-    // Guard against hijacking horizontal rows of identical/similar decorative motifs (flowers, stars, rotated/scaled leaves)
+    // Guard against hijacking horizontal row of identical non-text ornamental motifs (stars, leaves, diamonds)
     const closedCore = coreCluster.filter(
-      (c) => c.unit.kind === 'closed_island' && c.unit.outerPts,
+      (c) => c.unit.kind === 'closed_island' && c.unit.outerPts && c.unit.holePolys.length === 0,
     );
-    if (coreCluster.length >= 3 && closedCore.length === coreCluster.length) {
-      const sigs = closedCore.map((c) => computeGlyphRigidSig(c.unit.outerPts!, toolkit));
-      if (sigs.every((s): s is NonNullable<typeof s> => Boolean(s))) {
-        const refSig = sigs[0];
-        let matchCount = 1;
-        let maxRotSpreadDeg = 0;
-        let hasScaleVar = false;
-        const baseSamples = refSig.samples.map((p) => ({
-          x: (p.x - refSig.cx) / Math.max(1e-5, refSig.charRad),
-          y: (p.y - refSig.cy) / Math.max(1e-5, refSig.charRad),
-        }));
-        const refAng = Math.atan2(
-          refSig.samples[0].y - refSig.cy,
-          refSig.samples[0].x - refSig.cx,
-        );
-        void refAng;
-
-        for (let k = 1; k < closedCore.length; k++) {
-          const sk = sigs[k];
-          const scRatio = sk.charRad / Math.max(1e-5, refSig.charRad);
-          if (scRatio < 0.45 || scRatio > 2.2) continue;
-          if (Math.abs(scRatio - 1) > 0.12) hasScaleVar = true;
-
-          // Scale-normalized rotational Procrustes check across 48 uniform contour samples
-          const candSamples = sk.samples.map((p) => ({
-            x: (p.x - sk.cx) / Math.max(1e-5, sk.charRad),
-            y: (p.y - sk.cy) / Math.max(1e-5, sk.charRad),
-          }));
-          let bestErr = Infinity;
-          let bestCos = 1;
-          let bestSin = 0;
-          for (let shift = 0; shift < baseSamples.length; shift += 2) {
-            let a = 0;
-            let b = 0;
-            for (let m = 0; m < baseSamples.length; m++) {
-              const p = baseSamples[(m + shift) % baseSamples.length];
-              const q = candSamples[m];
-              a += p.x * q.x + p.y * q.y;
-              b += p.x * q.y - p.y * q.x;
-            }
-            const norm = Math.hypot(a, b);
-            if (norm < 1e-6) continue;
-            const c = a / norm;
-            const s = b / norm;
-            let sum = 0;
-            for (let m = 0; m < baseSamples.length; m += 2) {
-              const p = baseSamples[(m + shift) % baseSamples.length];
-              const q = candSamples[m];
-              sum += Math.hypot(c * p.x - s * p.y - q.x, s * p.x + c * p.y - q.y);
-            }
-            const meanE = sum / (baseSamples.length / 2);
-            if (meanE < bestErr) {
-              bestErr = meanE;
-              bestCos = c;
-              bestSin = s;
-            }
+    if (
+      coreCluster.length >= 3 &&
+      closedCore.length === coreCluster.length
+    ) {
+      const s0 = computeGlyphRigidSig(coreCluster[0].unit.outerPts!, toolkit);
+      if (s0 && s0.circularity < 0.88) {
+        let allMatch = true;
+        for (let k = 1; k < coreCluster.length; k++) {
+          const sk = computeGlyphRigidSig(coreCluster[k].unit.outerPts!, toolkit);
+          if (!sk) {
+            allMatch = false;
+            break;
           }
-          const simNorm = clamp01(1 - bestErr * 1.6);
-          if (simNorm >= 0.78) {
-            matchCount++;
-            const rotDeg = Math.abs((Math.atan2(bestSin, bestCos) * 180) / Math.PI);
-            const normRot = Math.min(rotDeg, Math.abs(180 - rotDeg));
-            if (normRot > maxRotSpreadDeg) maxRotSpreadDeg = normRot;
+          const m = measureGlyphPairSimilarity(
+            s0,
+            coreCluster[0].unit.outerPts!,
+            sk,
+            coreCluster[k].unit.outerPts!,
+            true,
+          );
+          if (m.similarity < 0.91) {
+            allMatch = false;
+            break;
           }
         }
-
-        // Compute horizontal spacing ratio between sorted boxes
-        const xGaps: number[] = [];
-        for (let k = 1; k < closedCore.length; k++) {
-          xGaps.push(Math.max(0, closedCore[k].unit.minX - closedCore[k - 1].unit.maxX));
-        }
-        xGaps.sort((a, b) => a - b);
-        const medianXGap = xGaps[Math.floor(xGaps.length * 0.5)] ?? 0;
-        const gapToWidth = medianXGap / Math.max(1, medianW);
-
-        // Distinguish decorative ornament rows (spaced apart, rotated/scaled, or solid/wavy non-letter silhouettes)
-        // from tightly kerned upright uniform text strings like "OOO" or "888".
-        const mostlySameShape = matchCount >= Math.max(3, closedCore.length - 1);
-        const looksLikeOrnamentRow =
-          maxRotSpreadDeg > 16 ||
-          hasScaleVar ||
-          gapToWidth >= 0.45 ||
-          (closedCore[0].unit.holePolys.length === 0 && refSig.circularity < 0.88);
-        if (mostlySameShape && looksLikeOrnamentRow && refSig.circularity < 0.94) {
-          continue;
-        }
+        if (allMatch) continue;
       }
     }
 

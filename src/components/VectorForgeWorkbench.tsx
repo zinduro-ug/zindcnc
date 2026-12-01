@@ -248,8 +248,6 @@ export function VectorForgeWorkbench({
   const [contourFilter, setContourFilter] = useState<ContourFilterMode>('all');
   const [skipContourView, setSkipContourView] = useState<boolean>(false);
   const [normalizeRepeatedShapes, setNormalizeRepeatedShapes] = useState<boolean>(false);
-  const [enablePatternEngine, setEnablePatternEngine] = useState<boolean>(true);
-  const [disabledPatternGroupIds, setDisabledPatternGroupIds] = useState<string[]>([]);
   const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('none');
   const [sharpenMode, setSharpenMode] = useState<SharpenMode>('off');
 
@@ -316,8 +314,6 @@ export function VectorForgeWorkbench({
         contourFilter,
         skipContourView,
         normalizeRepeatedShapes,
-        enablePatternEngine,
-        disabledPatternGroupIds,
         symmetryMode,
         kerfMm,
         minBridgeMm,
@@ -341,8 +337,6 @@ export function VectorForgeWorkbench({
     contourFilter,
     skipContourView,
     normalizeRepeatedShapes,
-    enablePatternEngine,
-    disabledPatternGroupIds,
     symmetryMode,
     kerfMm,
     minBridgeMm,
@@ -481,15 +475,8 @@ export function VectorForgeWorkbench({
     setRawUneditedRaster(buf);
     setRawUneditedPreviewUrl(url);
     setSourceMetadata(undefined);
-    setDisabledPatternGroupIds([]);
     setExportView('active');
   };
-
-  const togglePatternGroupEnabled = useCallback((groupId: string) => {
-    setDisabledPatternGroupIds((prev) =>
-      prev.includes(groupId) ? prev.filter((id) => id !== groupId) : [...prev, groupId],
-    );
-  }, []);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -524,7 +511,6 @@ export function VectorForgeWorkbench({
       setSourceRaster(rawUneditedRaster);
       setSourcePreviewUrl(rawUneditedPreviewUrl);
     }
-    setDisabledPatternGroupIds([]);
     setExportView('active');
     setCleanupModalOpen(false);
   };
@@ -540,7 +526,6 @@ export function VectorForgeWorkbench({
     }
     setSourceRaster(cleanedRaster);
     setSourcePreviewUrl(cleanedPreviewUrl);
-    setDisabledPatternGroupIds([]);
     setExportView('active');
     setCleanupModalOpen(false);
   };
@@ -1230,16 +1215,6 @@ export function VectorForgeWorkbench({
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
-                data-testid="vf-pattern-engine-toggle"
-                checked={enablePatternEngine}
-                onChange={(e) => setEnablePatternEngine(e.target.checked)}
-                className="accent-[#111827] dark:accent-[#F3F4F6]"
-              />
-              <span>Pattern Engine</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
                 data-testid="vf-repeat-shape-toggle"
                 checked={normalizeRepeatedShapes}
                 onChange={(e) => setNormalizeRepeatedShapes(e.target.checked)}
@@ -1281,38 +1256,6 @@ export function VectorForgeWorkbench({
               <option value="force">Sharpen: Force</option>
             </select>
           </div>
-          {result?.regionalAnalysis?.patternGroups &&
-            result.regionalAnalysis.patternGroups.length > 0 && (
-              <div
-                data-testid="vf-pattern-groups-controls"
-                className="w-full pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center gap-2 text-[11px]"
-              >
-                <span className="font-mono text-[10.5px] text-[#6B7280] dark:text-[#9CA3AF]">
-                  PATTERN GROUPS:
-                </span>
-                {result.regionalAnalysis.patternGroups.map((pg) => {
-                  const isDisabled = pg.disabledByUser || disabledPatternGroupIds.includes(pg.groupId);
-                  return (
-                    <label
-                      key={pg.groupId}
-                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        data-testid={`vf-pattern-group-toggle-${pg.regionId}`}
-                        checked={!isDisabled}
-                        onChange={() => togglePatternGroupEnabled(pg.groupId)}
-                        className="accent-[#111827] dark:accent-[#F3F4F6]"
-                      />
-                      <span className="font-mono text-[10.5px]">
-                        {pg.groupId} ({pg.instanceCount}x {pg.transformLabel} · Ex #{pg.exemplarInstanceIndex} ·{' '}
-                        {pg.confidence.toFixed(2)})
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
 
           {/* Row 3: Operator Job Pack & Reference PDF Metadata */}
           <div className="w-full pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center gap-2 text-[11.5px]">
@@ -1895,52 +1838,6 @@ export function VectorForgeWorkbench({
                           </span>
                         </div>
                       ))}
-                    </div>
-                  )}
-                {result.regionalAnalysis.patternGroups &&
-                  result.regionalAnalysis.patternGroups.length > 0 && (
-                    <div
-                      data-testid="vf-pattern-groups-debug"
-                      className="mt-2.5 pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-col gap-1"
-                    >
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-[#9CA3AF]">
-                        Pattern Reconstruction ({result.regionalAnalysis.patternGroups.length} group
-                        {result.regionalAnalysis.patternGroups.length === 1 ? '' : 's'})
-                      </div>
-                      {result.regionalAnalysis.patternGroups.map((pg) => {
-                        const isDisabled =
-                          pg.disabledByUser || disabledPatternGroupIds.includes(pg.groupId);
-                        return (
-                          <div
-                            key={pg.groupId}
-                            className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded bg-[#F7F7F8] dark:bg-[#0B0F17] border border-[#E5E7EB] dark:border-[#232C3B] text-[10.5px]"
-                          >
-                            <span className="text-[#111827] dark:text-[#F3F4F6]">
-                              {pg.formattedSummary}
-                              {pg.recoveredDetailCount > 0
-                                ? ` · recovered ${pg.recoveredDetailCount}`
-                                : ''}
-                              {pg.preservedVariantCount > 0
-                                ? ` · variants ${pg.preservedVariantCount}`
-                                : ''}
-                              {pg.isHierarchical
-                                ? ` · hierarchical (${pg.subMotifCount} sub-instances)`
-                                : ''}
-                            </span>
-                            {pg.patternKind !== 'typography_repeat' && (
-                              <label className="inline-flex items-center gap-1 cursor-pointer text-[#6B7280] dark:text-[#9CA3AF]">
-                                <input
-                                  type="checkbox"
-                                  checked={!isDisabled}
-                                  onChange={() => togglePatternGroupEnabled(pg.groupId)}
-                                  className="accent-[#111827] dark:accent-[#F3F4F6]"
-                                />
-                                <span>{isDisabled ? 'Disabled (Stage A)' : 'Normalize'}</span>
-                              </label>
-                            )}
-                          </div>
-                        );
-                      })}
                     </div>
                   )}
               </details>

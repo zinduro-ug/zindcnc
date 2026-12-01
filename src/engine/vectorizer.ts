@@ -4266,8 +4266,6 @@ export function vectorizeCncRaster(
         snapHoleDiameters,
         hollowStrokeDetection,
         forceRegionalMerge: options.forceRegionalMerge,
-        enablePatternEngine: options.enablePatternEngine,
-        disabledPatternGroupIds: options.disabledPatternGroupIds,
         toolkit: {
           extractOrderedContainmentLoops,
           extractSkeletonChains,

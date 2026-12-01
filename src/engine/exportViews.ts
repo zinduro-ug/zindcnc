@@ -52,74 +52,41 @@ export function hasDocumentGeometryInLayers(
 
 /**
  * Filters a canonical `VectorDocument` to keep only entities matching `keepLayerIds`
- * (preserving transitive referenced prototypes and hierarchical groups without SVG XML parsing).
+ * (preserving referenced prototypes and groups without SVG XML string parsing).
  */
 export function filterVectorDocumentLayers(
   doc: VectorDocument,
   keepLayerIds: string[],
 ): VectorDocument {
   const keepSet = new Set(keepLayerIds);
-  const entityMap = new Map<string, GeometryEntity>();
-  for (const ent of doc.entities) entityMap.set(ent.id, ent);
-
-  const subtreeHasKeptLayer = (id: string, depth = 0, seen = new Set<string>()): boolean => {
-    if (depth > 16 || seen.has(id)) return false;
-    seen.add(id);
-    const ent = entityMap.get(id);
-    if (!ent) return false;
-    if (ent.kind === 'group') {
-      return ent.childIds.some((cid) => subtreeHasKeptLayer(cid, depth + 1, seen));
-    }
-    if (ent.kind === 'instance') {
-      const target = entityMap.get(ent.sourceId);
-      if (!target) return false;
-      if (target.kind === 'group' || target.kind === 'instance') {
-        return subtreeHasKeptLayer(target.id, depth + 1, seen);
-      }
-      return keepSet.has(ent.layer ?? target.layer);
-    }
-    return keepSet.has(ent.layer);
-  };
-
-  const keptIds = new Set<string>();
-  const includeSubtree = (id: string, depth = 0) => {
-    if (depth > 16 || keptIds.has(id)) return;
-    const ent = entityMap.get(id);
-    if (!ent) return;
-    if (ent.kind === 'group') {
-      const validChildren = ent.childIds.filter((cid) => subtreeHasKeptLayer(cid));
-      if (validChildren.length === 0) return;
-      keptIds.add(id);
-      for (const cid of validChildren) includeSubtree(cid, depth + 1);
-      return;
-    }
-    if (ent.kind === 'instance') {
-      if (!subtreeHasKeptLayer(id)) return;
-      keptIds.add(id);
-      includeSubtree(ent.sourceId, depth + 1);
-      return;
-    }
-    if (keepSet.has(ent.layer) || ent.parentId === '__proto__') {
-      keptIds.add(id);
-    }
-  };
+  const keptEntities: GeometryEntity[] = [];
+  const referencedProtoIds = new Set<string>();
+  const referencedGroupChildIds = new Set<string>();
 
   for (const ent of doc.entities) {
     if (ent.parentId === '__proto__') continue;
-    if (subtreeHasKeptLayer(ent.id)) {
-      includeSubtree(ent.id);
+    if (ent.kind === 'instance') {
+      if (keepSet.has(ent.layer)) {
+        keptEntities.push(ent);
+        referencedProtoIds.add(ent.sourceId);
+      }
+    } else if (ent.kind === 'group') {
+      if (keepSet.has(ent.layer)) {
+        keptEntities.push(ent);
+        for (const cid of ent.childIds) referencedGroupChildIds.add(cid);
+      }
+    } else if (keepSet.has(ent.layer)) {
+      keptEntities.push(ent);
     }
   }
 
-  const keptEntities: GeometryEntity[] = [];
   for (const ent of doc.entities) {
-    if (!keptIds.has(ent.id)) continue;
-    if (ent.kind === 'group') {
-      keptEntities.push({
-        ...ent,
-        childIds: ent.childIds.filter((cid) => keptIds.has(cid)),
-      });
-    } else {
+    if (ent.parentId === '__proto__' && referencedProtoIds.has(ent.id)) {
+      keptEntities.push(ent);
+    } else if (
+      referencedGroupChildIds.has(ent.id) &&
+      !keptEntities.some((k) => k.id === ent.id)
+    ) {
       keptEntities.push(ent);
     }
   }

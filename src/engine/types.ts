@@ -303,69 +303,6 @@ export interface TextRegionDiagnostic {
   glyphs: GlyphTopologyDiagnostic[];
 }
 
-export type PatternTransformKind =
-  | 'translation'
-  | 'rotation'
-  | 'mirror_x'
-  | 'mirror_y'
-  | 'mirror_diag'
-  | 'uniform_scale'
-  | 'rotation_and_scale'
-  | 'rotational_array'
-  | 'grid_repeat';
-
-export type PatternInstanceStatus =
-  | 'exemplar'
-  | 'propagated'
-  | 'recovered_detail'
-  | 'variant_preserved';
-
-export interface PatternInstanceDiagnostic {
-  instanceId: string;
-  instanceIndex: number;
-  sourceUnitId: number;
-  status: PatternInstanceStatus;
-  exemplarScore: number;
-  edgeClarity: number;
-  completeness: number;
-  topologyStability: number;
-  ambiguityPenalty: number;
-  consensusAgreement: number;
-  prePropagationSimilarity: number;
-  postPropagationIoU: number;
-  postPropagationContourScore: number;
-  transformKind: PatternTransformKind;
-  rotationDeg: number;
-  scaleFactor: number;
-  mirrored: boolean;
-  mirrorAxis?: 'x' | 'y' | 'diag';
-  bboxMm: { x: number; y: number; w: number; h: number };
-  reason?: string;
-}
-
-export interface PatternGroupDiagnostic {
-  groupId: string;
-  regionId: number;
-  patternKind: 'motif_family' | 'circle_array' | 'typography_repeat';
-  instanceCount: number;
-  convergedCount: number;
-  preservedVariantCount: number;
-  recoveredDetailCount: number;
-  dominantTransform: PatternTransformKind;
-  transformLabel: string;
-  exemplarInstanceIndex: number;
-  exemplarUnitId: number;
-  exemplarScore: number;
-  confidence: number;
-  isHierarchical: boolean;
-  subMotifCount: number;
-  disabledByUser: boolean;
-  gridDetected?: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
-  rotationalSymmetryCenterMm?: Point;
-  formattedSummary: string;
-  instances: PatternInstanceDiagnostic[];
-}
-
 export interface RegionalAnalysisSummary {
   enabled: boolean;
   usedMixedPipeline: boolean;
@@ -376,7 +313,6 @@ export interface RegionalAnalysisSummary {
   regions: RegionDiagnostic[];
   summaryLines: string[];
   typographyRegions?: TextRegionDiagnostic[];
-  patternGroups?: PatternGroupDiagnostic[];
 }
 
 export type SharpenMode = 'off' | 'auto' | 'force';
@@ -434,10 +370,6 @@ export interface VectorizeOptions {
   regionalAnalysis?: boolean;
   /** Force multi-specialist regional reconstruction merge even when only one specialist dominates. */
   forceRegionalMerge?: boolean;
-  /** Enable evidence-based Pattern Reconstruction Engine (default true). */
-  enablePatternEngine?: boolean;
-  /** Group IDs whose pattern propagation is disabled by user override (retains Stage A geometry). */
-  disabledPatternGroupIds?: string[];
   /** Internal recursion guard when generating synchronized Dual-View SVGs. */
   _skipDualView?: boolean;
   /** Internal recursion guard for tile sub-runs. */
