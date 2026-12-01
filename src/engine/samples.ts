@@ -569,6 +569,174 @@ export const SAMPLE_FIXTURES: SampleFixture[] = [
       return { width: w, height: h, data: d };
     },
   },
+  {
+    id: 'mixed-architectural-sign',
+    name: 'Mixed Architectural Plaque',
+    subtitle: 'Frame + organic crest + CAD cutout + CNC text + stars + bores · 640×440',
+    width: 640,
+    height: 440,
+    buildBuffer: () => {
+      const w = 640;
+      const h = 440;
+      const d = createWhiteCanvas(w, h);
+      const ink = [18, 22, 28] as const;
+
+      // 1. Outer architectural frame border (CADPrimitiveEngine)
+      fillRect(d, w, h, 24, 24, 592, 392, ...ink);
+      fillRect(d, w, h, 40, 40, 560, 360, 255, 255, 255);
+
+      // 2. Four corner circular mounting holes (CircleArcEngine)
+      for (const [cx, cy] of [
+        [68, 68],
+        [572, 68],
+        [68, 372],
+        [572, 372],
+      ]) {
+        fillCircle(d, w, h, cx, cy, 12, ...ink);
+      }
+
+      // 3. Upper-left smooth curved organic leaf crest (OrganicEngine)
+      const leafCx = 195;
+      const leafCy = 128;
+      for (let y = 72; y <= 184; y++) {
+        for (let x = 115; x <= 275; x++) {
+          const dx = x - leafCx;
+          const dy = y - leafCy;
+          const u = dx * 0.94 + dy * 0.34;
+          const v = -dx * 0.34 + dy * 0.94;
+          const halfL = 68;
+          if (Math.abs(u) <= halfL) {
+            const t = u / halfL;
+            const spine = 9 * Math.sin(t * Math.PI * 0.5);
+            const env = 34 * Math.pow(Math.max(0, 1 - t * t), 0.78);
+            if (Math.abs(v - spine) <= env) {
+              setPixel(d, w, h, x, y, ...ink);
+            }
+          }
+        }
+      }
+
+      // 4. Upper-right sharp geometric CAD chamfered L-bracket shape (CADPrimitiveEngine)
+      for (let y = 78; y <= 176; y++) {
+        for (let x = 385; x <= 515; x++) {
+          const inHoriz = y >= 134 && y <= 176 && x >= 385 && x <= 515;
+          const inVert = x >= 385 && x <= 434 && y >= 78 && y <= 176;
+          const chamferCut = x + y < 480;
+          if ((inHoriz || inVert) && !chamferCut) {
+            setPixel(d, w, h, x, y, ...ink);
+          }
+        }
+      }
+
+      // 5. Center typography "CNC" (TypographyEngine)
+      // 'C' at x=212..268, y=206..268
+      fillRect(d, w, h, 212, 206, 54, 15, ...ink);
+      fillRect(d, w, h, 212, 206, 16, 62, ...ink);
+      fillRect(d, w, h, 212, 253, 54, 15, ...ink);
+      // 'N' at x=292..348, y=206..268
+      fillRect(d, w, h, 292, 206, 15, 62, ...ink);
+      drawThickLine(d, w, h, 300, 212, 340, 262, 14, ...ink);
+      fillRect(d, w, h, 333, 206, 15, 62, ...ink);
+      // 'C' at x=372..428, y=206..268
+      fillRect(d, w, h, 372, 206, 54, 15, ...ink);
+      fillRect(d, w, h, 372, 206, 16, 62, ...ink);
+      fillRect(d, w, h, 372, 253, 54, 15, ...ink);
+
+      // 6. Thin single-line engraving score strokes flanking the text (CenterlineEngine)
+      drawThickLine(d, w, h, 88, 237, 178, 237, 3, ...ink);
+      drawThickLine(d, w, h, 462, 237, 552, 237, 3, ...ink);
+
+      // 7. Bottom horizontal row of 4 identical 4-point star motifs (PatternEngine)
+      for (const scx of [165, 268, 372, 475]) {
+        const scy = 342;
+        for (let y = scy - 26; y <= scy + 26; y++) {
+          for (let x = scx - 26; x <= scx + 26; x++) {
+            const dx = Math.abs(x - scx);
+            const dy = Math.abs(y - scy);
+            // 4-point concave diamond star
+            if (dx + dy <= 24 && (dx <= 7 || dy <= 7 || dx * dy <= 42)) {
+              setPixel(d, w, h, x, y, ...ink);
+            }
+          }
+        }
+      }
+
+      return { width: w, height: h, data: d };
+    },
+  },
+  {
+    id: 'signage-typography-plaque',
+    name: 'Signage Typography Plaque (500mm)',
+    subtitle:
+      'Framed signage benchmark: outlined DO8, subtitle Oi-BO & phone 080-080 · 720×420',
+    width: 720,
+    height: 420,
+    buildBuffer: () => {
+      const w = 720;
+      const h = 420;
+      const d = createWhiteCanvas(w, h);
+      const ink = [16, 18, 22] as const;
+
+      // Outer rectangular sign border
+      fillRect(d, w, h, 20, 20, 680, 380, ...ink);
+      fillRect(d, w, h, 34, 34, 652, 352, 255, 255, 255);
+
+      // Large outlined display lettering "DO8" (nested double-wall outer + counter rings)
+      // Outlined 'D'
+      fillRect(d, w, h, 120, 62, 100, 116, ...ink);
+      fillRect(d, w, h, 127, 69, 86, 102, 255, 255, 255);
+      fillRect(d, w, h, 148, 90, 44, 60, ...ink);
+      fillRect(d, w, h, 154, 96, 32, 48, 255, 255, 255);
+      // Outlined 'O'
+      fillRect(d, w, h, 250, 62, 100, 116, ...ink);
+      fillRect(d, w, h, 257, 69, 86, 102, 255, 255, 255);
+      fillRect(d, w, h, 278, 90, 44, 60, ...ink);
+      fillRect(d, w, h, 284, 96, 32, 48, 255, 255, 255);
+      // Outlined '8' (2 nested counter rings)
+      fillRect(d, w, h, 380, 62, 100, 116, ...ink);
+      fillRect(d, w, h, 387, 69, 86, 102, 255, 255, 255);
+      fillRect(d, w, h, 408, 84, 44, 28, ...ink);
+      fillRect(d, w, h, 414, 90, 32, 16, 255, 255, 255);
+      fillRect(d, w, h, 408, 126, 44, 30, ...ink);
+      fillRect(d, w, h, 414, 132, 32, 18, 255, 255, 255);
+
+      // Small subtitle filled glyphs "Oi-BO" (detached 'i' dot, hyphen '-', double counter 'B', 'O')
+      fillRect(d, w, h, 170, 215, 28, 37, ...ink);
+      fillRect(d, w, h, 177, 222, 14, 23, 255, 255, 255);
+      // 'i' dot + stem
+      fillRect(d, w, h, 214, 215, 8, 7, ...ink);
+      fillRect(d, w, h, 214, 228, 8, 24, ...ink);
+      // '-'
+      fillRect(d, w, h, 238, 232, 16, 6, ...ink);
+      // 'B'
+      fillRect(d, w, h, 270, 215, 28, 37, ...ink);
+      fillRect(d, w, h, 277, 221, 14, 10, 255, 255, 255);
+      fillRect(d, w, h, 277, 237, 14, 9, 255, 255, 255);
+      // 'O'
+      fillRect(d, w, h, 314, 215, 28, 37, ...ink);
+      fillRect(d, w, h, 321, 222, 14, 23, 255, 255, 255);
+
+      // Numeric phone row "080-080" (repeated digits '0' & '8' + hyphen)
+      const xs = [130, 185, 240, 295, 340, 395, 450];
+      for (let idx = 0; idx < xs.length; idx++) {
+        const x = xs[idx];
+        if (idx === 3) {
+          fillRect(d, w, h, x, 318, 24, 8, ...ink);
+          continue;
+        }
+        if (idx === 1 || idx === 5) {
+          fillRect(d, w, h, x, 292, 36, 60, ...ink);
+          fillRect(d, w, h, x + 9, 300, 18, 17, 255, 255, 255);
+          fillRect(d, w, h, x + 9, 327, 18, 17, 255, 255, 255);
+        } else {
+          fillRect(d, w, h, x, 292, 36, 60, ...ink);
+          fillRect(d, w, h, x + 9, 301, 18, 42, 255, 255, 255);
+        }
+      }
+
+      return { width: w, height: h, data: d };
+    },
+  },
 ];
 
 export function rasterBufferToDataUrl(buffer: RasterBuffer): string {

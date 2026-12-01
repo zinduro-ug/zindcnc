@@ -1,25 +1,101 @@
 @import "tailwindcss";
-
-@theme {
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-}
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
+  :root {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --bg-app: #F7F7F8;
+    --surface-card: #FFFFFF;
+    --border-hairline: #E5E7EB;
+    --ink-primary: #111827;
+    --ink-secondary: #4B5563;
+    --surface-hover: #F3F4F6;
+  }
+
+  .dark {
+    --bg-app: #0B0F17;
+    --surface-card: #121824;
+    --border-hairline: #232C3B;
+    --ink-primary: #F3F4F6;
+    --ink-secondary: #9CA3AF;
+    --surface-hover: #1A2232;
+    color-scheme: dark;
+  }
+
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--bg-app);
+    color: var(--ink-primary);
+    margin: 0;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 }
 
-.checkerboard-surface {
-  background-color: #ffffff;
-  background-image:
-    linear-gradient(45deg, #f1f5f9 25%, transparent 25%),
-    linear-gradient(-45deg, #f1f5f9 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #f1f5f9 75%),
-    linear-gradient(-45deg, transparent 75%, #f1f5f9 75%);
+.cad-stage-grid {
+  background-color: #F7F7F8;
+  background-image: radial-gradient(#D1D5DB 1px, transparent 1px);
   background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+
+.dark .cad-stage-grid {
+  background-color: #0B0F17;
+  background-image: radial-gradient(#263142 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.rauf-svg-container svg {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  display: block;
+}
+
+.rauf-svg-monochrome svg g,
+.rauf-svg-monochrome svg path,
+.rauf-svg-monochrome svg circle {
+  stroke: #111111 !important;
+  stroke-width: 0.5px !important;
+  vector-effect: non-scaling-stroke !important;
+}
+
+.rauf-svg-cam svg g#outer_perimeter,
+.rauf-svg-cam svg g#outer_profile {
+  stroke-width: 1.6px !important;
+  vector-effect: non-scaling-stroke !important;
+}
+
+.rauf-svg-cam svg g#inner_pockets,
+.rauf-svg-cam svg g#holes {
+  stroke-width: 1.3px !important;
+  vector-effect: non-scaling-stroke !important;
+}
+
+.rauf-svg-cam svg g#centerlines_score,
+.rauf-svg-cam svg g#centerlines,
+.rauf-svg-cam svg g#features {
+  stroke-width: 1.0px !important;
+  vector-effect: non-scaling-stroke !important;
+}
+
+.vf-hide-outer svg g#outer_perimeter,
+.vf-hide-outer svg g#outer_profile {
+  display: none !important;
+}
+
+.vf-hide-pockets svg g#inner_pockets,
+.vf-hide-pockets svg g#holes {
+  display: none !important;
+}
+
+.vf-hide-score svg g#centerlines_score,
+.vf-hide-score svg g#centerlines,
+.vf-hide-score svg g#features {
+  display: none !important;
 }

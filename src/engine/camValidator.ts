@@ -5,131 +5,38 @@ import {
   CncWarning,
   Point,
 } from './types';
+import {
+  buildVectorDocument,
+  computePrimitiveBoundsMm,
+  createCircleEntity,
+  createContourOrCompoundFromPath,
+  GeometryEntity,
+  resolveWorldPrimitives,
+  sampleCircularArcPoints,
+  sampleContourToPoints,
+  sampleCubicBezierPoints,
+  sampleQuadraticBezierPoints,
+  VectorDocument,
+} from './vectorDocument';
 
 interface BoundarySample {
   x: number;
   y: number;
   contourId: number;
   isOuter: boolean;
+  isTypography: boolean;
 }
 
 interface ContourPolyline {
   contourId: number;
   isOuter: boolean;
+  isTypography: boolean;
   pts: Point[];
   minX: number;
   maxX: number;
   minY: number;
   maxY: number;
   areaMm2: number;
-}
-
-/**
- * Samples path M/L/H/V/A/C subpaths cleanly into millimeter polygons for physical CAM validation.
- */
-function samplePathPolylinesMm(d: string): Point[][] {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?/g);
-  if (!tokens) return [];
-  const polys: Point[][] = [];
-  let curPoly: Point[] = [];
-  let i = 0;
-  let cmd = '';
-  let cx = 0;
-  let cy = 0;
-  let sx = 0;
-  let sy = 0;
-  const nextNum = () => Number(tokens[i++]);
-
-  const flushPoly = () => {
-    if (curPoly.length >= 2) polys.push(curPoly);
-    curPoly = [];
-  };
-
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (/^[a-zA-Z]$/.test(t)) {
-      cmd = t;
-      i++;
-      if (cmd === 'Z' || cmd === 'z') {
-        if (curPoly.length > 0 && Math.hypot(sx - cx, sy - cy) > 1e-4) {
-          curPoly.push({ x: sx, y: sy });
-        }
-        cx = sx;
-        cy = sy;
-        flushPoly();
-      }
-      continue;
-    }
-
-    switch (cmd) {
-      case 'M': {
-        flushPoly();
-        cx = nextNum();
-        cy = nextNum();
-        sx = cx;
-        sy = cy;
-        curPoly.push({ x: cx, y: cy });
-        cmd = 'L';
-        break;
-      }
-      case 'L': {
-        cx = nextNum();
-        cy = nextNum();
-        curPoly.push({ x: cx, y: cy });
-        break;
-      }
-      case 'H': {
-        cx = nextNum();
-        curPoly.push({ x: cx, y: cy });
-        break;
-      }
-      case 'V': {
-        cy = nextNum();
-        curPoly.push({ x: cx, y: cy });
-        break;
-      }
-      case 'A': {
-        nextNum();
-        nextNum();
-        nextNum();
-        nextNum();
-        nextNum();
-        const nx = nextNum();
-        const ny = nextNum();
-        for (let k = 1; k <= 6; k++) {
-          const f = k / 6;
-          curPoly.push({ x: cx + (nx - cx) * f, y: cy + (ny - cy) * f });
-        }
-        cx = nx;
-        cy = ny;
-        break;
-      }
-      case 'C': {
-        const x1 = nextNum();
-        const y1 = nextNum();
-        const x2 = nextNum();
-        const y2 = nextNum();
-        const nx = nextNum();
-        const ny = nextNum();
-        for (let k = 1; k <= 6; k++) {
-          const u = k / 6;
-          const m = 1 - u;
-          curPoly.push({
-            x: m * m * m * cx + 3 * m * m * u * x1 + 3 * m * u * u * x2 + u * u * u * nx,
-            y: m * m * m * cy + 3 * m * m * u * y1 + 3 * m * u * u * y2 + u * u * u * ny,
-          });
-        }
-        cx = nx;
-        cy = ny;
-        break;
-      }
-      default:
-        i++;
-        break;
-    }
-  }
-  flushPoly();
-  return polys;
 }
 
 function polyAreaMm2(pts: Point[]): number {
@@ -144,20 +51,17 @@ function polyAreaMm2(pts: Point[]): number {
 }
 
 /**
- * Validates CNC manufacturability against physical kerf, minimum bridge/web width,
- * and minimum hole / micro-island dimensions in millimeters.
+ * Validates CNC manufacturability directly from canonical `VectorDocument`
+ * (using true circle radii, accurate arc/Bezier sampling, and semantic typography/hole metadata).
  */
-export function validateCamManufacturability(params: {
-  outerCircles: CncCircle[];
-  outerPaths: CncPath[];
-  pocketCircles: CncCircle[];
-  pocketPaths: CncPath[];
+export function validateCamManufacturabilityFromDocument(params: {
+  document: VectorDocument;
   kerfMm: number;
   minBridgeMm: number;
   minHoleMm: number;
   isFilledGraphicMode?: boolean;
 }): CamValidationSummary {
-  const { kerfMm, minBridgeMm, minHoleMm, isFilledGraphicMode = false } = params;
+  const { document, kerfMm, minBridgeMm, minHoleMm, isFilledGraphicMode = false } = params;
   const warnings: CncWarning[] = [];
 
   if (isFilledGraphicMode) {
@@ -179,24 +83,33 @@ export function validateCamManufacturability(params: {
   const contours: ContourPolyline[] = [];
   let nextContourId = 1;
 
-  const addCircleContour = (c: CncCircle, isOuter: boolean) => {
-    const diam = c.r * 2;
+  const inspectCircleLike = (
+    cx: number,
+    cy: number,
+    r: number,
+    isOuter: boolean,
+    isTypography: boolean,
+  ) => {
+    const diam = r * 2;
     const cid = nextContourId++;
     const pts: Point[] = [];
     for (let k = 0; k <= 24; k++) {
       const a = (k / 24) * Math.PI * 2;
-      pts.push({ x: c.cx + c.r * Math.cos(a), y: c.cy + c.r * Math.sin(a) });
+      pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
     }
     contours.push({
       contourId: cid,
       isOuter,
+      isTypography,
       pts,
-      minX: c.cx - c.r,
-      maxX: c.cx + c.r,
-      minY: c.cy - c.r,
-      maxY: c.cy + c.r,
-      areaMm2: Math.PI * c.r * c.r,
+      minX: cx - r,
+      maxX: cx + r,
+      minY: cy - r,
+      maxY: cy + r,
+      areaMm2: Math.PI * r * r,
     });
+
+    if (isTypography) return;
 
     const minAllowed = Math.max(kerfMm, minHoleMm);
     if (!isOuter && diam < minAllowed) {
@@ -206,9 +119,9 @@ export function validateCamManufacturability(params: {
         id: `hole-${cid}`,
         kind: 'sub_kerf_hole',
         severity: severe ? 'error' : 'warning',
-        xMm: c.cx,
-        yMm: c.cy,
-        radiusMm: Math.max(c.r, minAllowed * 0.7),
+        xMm: cx,
+        yMm: cy,
+        radiusMm: Math.max(r, minAllowed * 0.7),
         actualMm: Number(diam.toFixed(2)),
         requiredMm: Number(minAllowed.toFixed(2)),
         title: severe ? 'Sub-kerf bore (< tool diameter)' : 'Undersized bore (< min hole)',
@@ -220,9 +133,9 @@ export function validateCamManufacturability(params: {
         id: `island-${cid}`,
         kind: 'micro_island',
         severity: 'warning',
-        xMm: c.cx,
-        yMm: c.cy,
-        radiusMm: Math.max(c.r, minHoleMm * 0.7),
+        xMm: cx,
+        yMm: cy,
+        radiusMm: Math.max(r, minHoleMm * 0.7),
         actualMm: Number(diam.toFixed(2)),
         requiredMm: Number(minHoleMm.toFixed(2)),
         title: 'Micro-island perimeter',
@@ -231,82 +144,109 @@ export function validateCamManufacturability(params: {
     }
   };
 
-  for (const c of params.outerCircles) addCircleContour(c, true);
-  for (const c of params.pocketCircles) addCircleContour(c, false);
+  const inspectPolyline = (pts: Point[], isOuter: boolean, isTypography: boolean) => {
+    if (pts.length < 3) return;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const pt of pts) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const bw = maxX - minX;
+    const bh = maxY - minY;
+    const area = polyAreaMm2(pts);
+    const minSpan = Math.min(bw, bh);
+    const equivDim = Math.min(minSpan, Math.sqrt(Math.max(0, area)));
+    const cid = nextContourId++;
 
-  const addPathContours = (paths: CncPath[], isOuter: boolean) => {
-    for (const p of paths) {
-      const polys = samplePathPolylinesMm(p.d);
-      for (const pts of polys) {
-        if (pts.length < 3) continue;
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-        for (const pt of pts) {
-          if (pt.x < minX) minX = pt.x;
-          if (pt.x > maxX) maxX = pt.x;
-          if (pt.y < minY) minY = pt.y;
-          if (pt.y > maxY) maxY = pt.y;
-        }
-        const bw = maxX - minX;
-        const bh = maxY - minY;
-        const area = polyAreaMm2(pts);
-        const minSpan = Math.min(bw, bh);
-        const equivDim = Math.min(minSpan, Math.sqrt(Math.max(0, area)));
-        const cid = nextContourId++;
+    contours.push({
+      contourId: cid,
+      isOuter,
+      isTypography,
+      pts,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      areaMm2: area,
+    });
 
-        contours.push({
-          contourId: cid,
-          isOuter,
-          pts,
-          minX,
-          maxX,
-          minY,
-          maxY,
-          areaMm2: area,
-        });
+    if (isTypography) return;
 
-        const cx = (minX + maxX) * 0.5;
-        const cy = (minY + maxY) * 0.5;
-        const minAllowed = Math.max(kerfMm, minHoleMm);
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const minAllowed = Math.max(kerfMm, minHoleMm);
 
-        if (!isOuter && (minSpan < minAllowed || area < minAllowed * minAllowed * 0.35)) {
-          subKerfHoleCount++;
-          const severe = minSpan < kerfMm;
-          warnings.push({
-            id: `pocket-${cid}`,
-            kind: 'sub_kerf_hole',
-            severity: severe ? 'error' : 'warning',
-            xMm: cx,
-            yMm: cy,
-            radiusMm: Math.max(minSpan * 0.65, minAllowed * 0.8),
-            actualMm: Number(equivDim.toFixed(2)),
-            requiredMm: Number(minAllowed.toFixed(2)),
-            title: severe ? 'Sub-kerf pocket cutout' : 'Undersized pocket cutout',
-            detail: `Pocket ${minSpan.toFixed(2)} mm < ${minAllowed.toFixed(2)} mm min hole`,
-          });
-        } else if (isOuter && (minSpan < minHoleMm || area < minHoleMm * minHoleMm * 0.5)) {
-          microIslandCount++;
-          warnings.push({
-            id: `island-${cid}`,
-            kind: 'micro_island',
-            severity: 'warning',
-            xMm: cx,
-            yMm: cy,
-            radiusMm: Math.max(minSpan * 0.65, minHoleMm * 0.8),
-            actualMm: Number(equivDim.toFixed(2)),
-            requiredMm: Number(minHoleMm.toFixed(2)),
-            title: 'Micro-island outer fragment',
-            detail: `Fragment ${minSpan.toFixed(2)} mm < ${minHoleMm.toFixed(2)} mm min island`,
-          });
-        }
-      }
+    if (!isOuter && (minSpan < minAllowed || area < minAllowed * minAllowed * 0.35)) {
+      subKerfHoleCount++;
+      const severe = minSpan < kerfMm;
+      warnings.push({
+        id: `pocket-${cid}`,
+        kind: 'sub_kerf_hole',
+        severity: severe ? 'error' : 'warning',
+        xMm: cx,
+        yMm: cy,
+        radiusMm: Math.max(minSpan * 0.65, minAllowed * 0.8),
+        actualMm: Number(equivDim.toFixed(2)),
+        requiredMm: Number(minAllowed.toFixed(2)),
+        title: severe ? 'Sub-kerf pocket cutout' : 'Undersized pocket cutout',
+        detail: `Pocket ${minSpan.toFixed(2)} mm < ${minAllowed.toFixed(2)} mm min hole`,
+      });
+    } else if (isOuter && (minSpan < minHoleMm || area < minHoleMm * minHoleMm * 0.5)) {
+      microIslandCount++;
+      warnings.push({
+        id: `island-${cid}`,
+        kind: 'micro_island',
+        severity: 'warning',
+        xMm: cx,
+        yMm: cy,
+        radiusMm: Math.max(minSpan * 0.65, minHoleMm * 0.8),
+        actualMm: Number(equivDim.toFixed(2)),
+        requiredMm: Number(minHoleMm.toFixed(2)),
+        title: 'Micro-island outer fragment',
+        detail: `Fragment ${minSpan.toFixed(2)} mm < ${minHoleMm.toFixed(2)} mm min island`,
+      });
     }
   };
 
-  addPathContours(params.outerPaths, true);
-  addPathContours(params.pocketPaths, false);
+  for (const ent of resolveWorldPrimitives(document)) {
+    const isOuter = ent.layer === 'outer_perimeter' || ent.layer === 'outer_profile';
+    const isPocket = ent.layer === 'inner_pockets' || ent.layer === 'holes';
+    if (!isOuter && !isPocket) continue;
+
+    const isTypography = Boolean(ent.semantic?.isTypography || ent.kind === 'glyph');
+
+    if (ent.kind === 'circle') {
+      inspectCircleLike(ent.cx, ent.cy, ent.r, isOuter, isTypography);
+    } else if (ent.kind === 'ellipse') {
+      inspectCircleLike(ent.cx, ent.cy, Math.min(ent.rx, ent.ry), isOuter, isTypography);
+    } else if (ent.kind === 'contour') {
+      const pts = sampleContourToPoints(ent, 12);
+      inspectPolyline(pts, isOuter, isTypography);
+    } else if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
+      for (let si = 0; si < ent.subpaths.length; si++) {
+        const sp = ent.subpaths[si];
+        const pts = sampleContourToPoints(sp, 12);
+        const subOuter = si === 0 ? isOuter : false;
+        inspectPolyline(pts, subOuter, isTypography);
+      }
+    } else if (ent.kind === 'circular_arc') {
+      const b = computePrimitiveBoundsMm(ent);
+      void b;
+      const pts = [ent.from, ...sampleCircularArcPoints(ent, 12)];
+      inspectPolyline(pts, isOuter, isTypography);
+    } else if (ent.kind === 'quadratic_bezier') {
+      const pts = [ent.from, ...sampleQuadraticBezierPoints(ent, 12)];
+      inspectPolyline(pts, isOuter, isTypography);
+    } else if (ent.kind === 'cubic_bezier') {
+      const pts = [ent.from, ...sampleCubicBezierPoints(ent, 12)];
+      inspectPolyline(pts, isOuter, isTypography);
+    }
+  }
 
   // Pinched bridge / web detector via spatial grid hashing over boundary samples in mm
   if (minBridgeMm > 0 && contours.length >= 2) {
@@ -316,9 +256,9 @@ export function validateCamManufacturability(params: {
     const grid = new Map<string, number[]>();
 
     for (const c of contours) {
-      for (let i = 0; i < c.pts.length - 1; i++) {
+      for (let i = 0; i < c.pts.length; i++) {
         const p0 = c.pts[i];
-        const p1 = c.pts[i + 1];
+        const p1 = c.pts[(i + 1) % c.pts.length];
         const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
         const steps = Math.max(1, Math.min(40, Math.ceil(segLen / stepMm)));
         for (let s = 0; s < steps; s++) {
@@ -326,7 +266,13 @@ export function validateCamManufacturability(params: {
           const sx = p0.x + (p1.x - p0.x) * t;
           const sy = p0.y + (p1.y - p0.y) * t;
           const idx = samples.length;
-          samples.push({ x: sx, y: sy, contourId: c.contourId, isOuter: c.isOuter });
+          samples.push({
+            x: sx,
+            y: sy,
+            contourId: c.contourId,
+            isOuter: c.isOuter,
+            isTypography: c.isTypography,
+          });
           const gx = Math.floor(sx / cellSize);
           const gy = Math.floor(sy / cellSize);
           const key = `${gx}:${gy}`;
@@ -342,6 +288,7 @@ export function validateCamManufacturability(params: {
 
     for (let i = 0; i < samples.length; i++) {
       const a = samples[i];
+      if (a.isTypography) continue;
       const gx = Math.floor(a.x / cellSize);
       const gy = Math.floor(a.y / cellSize);
       for (let dy = -1; dy <= 1; dy++) {
@@ -351,8 +298,7 @@ export function validateCamManufacturability(params: {
           for (const j of bucket) {
             if (j <= i) continue;
             const b = samples[j];
-            if (a.contourId === b.contourId) continue;
-            // Skip outer-to-outer checks unless close parts
+            if (b.isTypography || a.contourId === b.contourId) continue;
             const d2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y);
             if (d2 >= thrSq || d2 < 1e-6) continue;
             const pairKey =
@@ -369,7 +315,6 @@ export function validateCamManufacturability(params: {
       }
     }
 
-    // Deduplicate spatially close bridge warnings (cluster radius = max(1.8, minBridgeMm * 1.4))
     const rawBridges = Array.from(pairBest.values()).sort((u, v) => u.dist - v.dist);
     const bridgeCenters: Point[] = [];
     const clusterDist = Math.max(1.8, minBridgeMm * 1.4);
@@ -410,4 +355,47 @@ export function validateCamManufacturability(params: {
     microIslandCount,
     warnings,
   };
+}
+
+/**
+ * Legacy compatibility wrapper for array-based callers / unit tests.
+ */
+export function validateCamManufacturability(params: {
+  outerCircles: CncCircle[];
+  outerPaths: CncPath[];
+  pocketCircles: CncCircle[];
+  pocketPaths: CncPath[];
+  kerfMm: number;
+  minBridgeMm: number;
+  minHoleMm: number;
+  isFilledGraphicMode?: boolean;
+}): CamValidationSummary {
+  const entities: GeometryEntity[] = [];
+  let seq = 1;
+  for (const c of params.outerCircles) {
+    entities.push(createCircleEntity(`oc-${seq++}`, { ...c, layer: 'outer_perimeter' }));
+  }
+  for (const c of params.pocketCircles) {
+    entities.push(createCircleEntity(`pc-${seq++}`, { ...c, layer: 'inner_pockets' }));
+  }
+  for (const p of params.outerPaths) {
+    const ent = createContourOrCompoundFromPath(`op-${seq++}`, { ...p, layer: 'outer_perimeter' });
+    if (ent) entities.push(ent);
+  }
+  for (const p of params.pocketPaths) {
+    const ent = createContourOrCompoundFromPath(`pp-${seq++}`, { ...p, layer: 'inner_pockets' });
+    if (ent) entities.push(ent);
+  }
+  const doc = buildVectorDocument({
+    widthMm: 1000,
+    heightMm: 1000,
+    entities,
+  });
+  return validateCamManufacturabilityFromDocument({
+    document: doc,
+    kerfMm: params.kerfMm,
+    minBridgeMm: params.minBridgeMm,
+    minHoleMm: params.minHoleMm,
+    isFilledGraphicMode: params.isFilledGraphicMode,
+  });
 }

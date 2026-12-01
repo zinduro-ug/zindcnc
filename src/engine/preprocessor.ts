@@ -1,4 +1,11 @@
-import { CncPreprocessResult, RasterBuffer } from './types';
+import { computeSourceQualityDiagnostic } from './sourcePipeline';
+import {
+  CncPreprocessResult,
+  PreprocessingVersionRecord,
+  RasterBuffer,
+  SharpenMode,
+  SourceRasterMetadata,
+} from './types';
 
 interface CompositeOutput {
   lum: Float32Array;
@@ -220,6 +227,9 @@ function resampleSeparableLanczosFloat(
     }
     const invW = wSum > 1e-6 ? 1 / wSum : 1;
 
+    const xA = Math.max(0, Math.min(srcW - 1, ix));
+    const xB = Math.max(0, Math.min(srcW - 1, ix + 1));
+
     for (let y = 0; y < srcH; y++) {
       const row = y * srcW;
       let val = 0;
@@ -227,6 +237,10 @@ function resampleSeparableLanczosFloat(
         val += src[row + indices[k]] * weights[k];
       }
       val *= invW;
+      const lo = Math.min(src[row + xA], src[row + xB]);
+      const hi = Math.max(src[row + xA], src[row + xB]);
+      if (val < lo) val = lo;
+      else if (val > hi) val = hi;
       horiz[y * dstW + x] = val < 0 ? 0 : val > 255 ? 255 : val;
     }
   }
@@ -248,6 +262,8 @@ function resampleSeparableLanczosFloat(
     }
     const invW = wSum > 1e-6 ? 1 / wSum : 1;
     const dstRow = y * dstW;
+    const yAOff = Math.max(0, Math.min(srcH - 1, iy)) * dstW;
+    const yBOff = Math.max(0, Math.min(srcH - 1, iy + 1)) * dstW;
 
     for (let x = 0; x < dstW; x++) {
       let val = 0;
@@ -255,6 +271,10 @@ function resampleSeparableLanczosFloat(
         val += horiz[rowOffsets[k] + x] * weights[k];
       }
       val *= invW;
+      const lo = Math.min(horiz[yAOff + x], horiz[yBOff + x]);
+      const hi = Math.max(horiz[yAOff + x], horiz[yBOff + x]);
+      if (val < lo) val = lo;
+      else if (val > hi) val = hi;
       out[dstRow + x] = val < 0 ? 0 : val > 255 ? 255 : val;
     }
   }
@@ -942,21 +962,58 @@ export function extractEdtRidgeSkeleton(
   return skel;
 }
 
+export interface PreprocessCncOptions {
+  targetLongestPx?: number;
+  maxUpscaledPx?: number;
+  smoothingRadiusPx?: number;
+  preserveNativeResolution?: boolean;
+  skipResampling?: boolean;
+  sharpenMode?: SharpenMode;
+  sharpenAmount?: number;
+  sourceMetadata?: Partial<SourceRasterMetadata>;
+  tilingUsed?: boolean;
+  tileCount?: number;
+  tileOverlapPx?: number;
+}
+
 export function preprocessForCnc(
   source: RasterBuffer,
-  targetLongestPx = 2400,
-  maxUpscaledPx = 2600,
-  smoothingRadiusPx?: number,
+  targetLongestPxOrOptions: number | PreprocessCncOptions = 900,
+  maxUpscaledPxArg = 2000,
+  smoothingRadiusPxArg?: number,
 ): CncPreprocessResult {
+  const opts: PreprocessCncOptions =
+    typeof targetLongestPxOrOptions === 'object'
+      ? targetLongestPxOrOptions
+      : {
+          targetLongestPx: targetLongestPxOrOptions,
+          maxUpscaledPx: maxUpscaledPxArg,
+          smoothingRadiusPx: smoothingRadiusPxArg,
+        };
+
+  const targetLongestPx = opts.targetLongestPx ?? 900;
+  const maxUpscaledPx = opts.maxUpscaledPx ?? 2000;
+  const preserveNativeResolution = opts.preserveNativeResolution ?? true;
+  const skipResampling = opts.skipResampling ?? false;
+  const sharpenMode: SharpenMode = opts.sharpenMode ?? 'off';
+
   const origW = source.width;
   const origH = source.height;
   const longest = Math.max(origW, origH);
 
+  // Measure pre-enhancement source quality directly on untouched native pixels
+  const preDiagnostic = computeSourceQualityDiagnostic(source, {
+    metadataOverride: opts.sourceMetadata,
+    tilingUsed: opts.tilingUsed,
+    tileCount: opts.tileCount,
+    tileOverlapPx: opts.tileOverlapPx,
+  });
+
   const { lum: rawGray, rgb: rawRgb, isColorImage } = compositeSource(source);
 
   const resolvedSmooth =
-    smoothingRadiusPx !== undefined
-      ? Math.max(0, Math.min(2.0, smoothingRadiusPx))
+    opts.smoothingRadiusPx !== undefined
+      ? Math.max(0, Math.min(2.0, opts.smoothingRadiusPx))
       : detectAutoSmoothingRadiusPx(rawGray, origW, origH);
 
   // Apply light edge-preserving filter ONLY when block/JPEG noise is detected (0.0 for crisp linework)
@@ -975,35 +1032,74 @@ export function preprocessForCnc(
   let width = origW;
   let height = origH;
   let upscaledGray: Float32Array;
+  let resamplingUsed = false;
+  let resamplingReason = 'none (1:1 native resolution preserved)';
 
-  if (longest < targetLongestPx) {
-    upscaleFactor = Math.max(1, Math.min(2, maxUpscaledPx / longest));
-    width = Math.max(1, Math.round(origW * upscaleFactor));
-    height = Math.max(1, Math.round(origH * upscaleFactor));
-    upscaledGray =
-      upscaleFactor > 1.01
-        ? resampleSeparableLanczosFloat(smoothedOrigGray, origW, origH, width, height)
-        : smoothedOrigGray;
-  } else if (longest > maxUpscaledPx) {
+  if (!skipResampling && longest < targetLongestPx) {
+    const maxAllowedUpscale = longest < 450 ? Math.min(4, 1000 / Math.max(1, longest)) : 2;
+    upscaleFactor = Math.max(1, Math.min(maxAllowedUpscale, maxUpscaledPx / Math.max(1, longest)));
+    if (upscaleFactor > 1.01) {
+      width = Math.max(1, Math.round(origW * upscaleFactor));
+      height = Math.max(1, Math.round(origH * upscaleFactor));
+      upscaledGray = resampleSeparableLanczosFloat(smoothedOrigGray, origW, origH, width, height);
+      resamplingUsed = true;
+      resamplingReason = `low-res upscaling (${longest}px < ${targetLongestPx}px) for sub-pixel ridge stability`;
+    } else {
+      upscaledGray = smoothedOrigGray;
+    }
+  } else if (!preserveNativeResolution && !skipResampling && longest > maxUpscaledPx) {
     upscaleFactor = maxUpscaledPx / longest;
     width = Math.max(1, Math.round(origW * upscaleFactor));
     height = Math.max(1, Math.round(origH * upscaleFactor));
     upscaledGray = resampleSeparableLanczosFloat(smoothedOrigGray, origW, origH, width, height);
+    resamplingUsed = true;
+    resamplingReason = `legacy explicit cap downsample (${longest}px -> ${maxUpscaledPx}px)`;
   } else {
     upscaledGray = smoothedOrigGray;
   }
 
-  // Unsharp mask sharpens anti-aliased boundaries before thresholding
-  const sharpenedGray = applyUnsharpMaskFloat(upscaledGray, width, height, 0.42);
+  // Strictly conditional, optional, measurable sharpening (disabled by default for crisp CAD inputs)
+  let sharpeningApplied = false;
+  let sharpeningAmount = 0;
+  let sharpenedGray = upscaledGray;
+
+  const isBlurry =
+    preDiagnostic.estimatedEdgeSharpness < 0.45 &&
+    preDiagnostic.fgBgContrast > 0.25 &&
+    preDiagnostic.compressionArtifacts < 0.35;
+
+  if (sharpenMode === 'force') {
+    const reqAmt = Math.max(0, Math.min(0.8, opts.sharpenAmount ?? 0.35));
+    if (reqAmt > 0.01) {
+      sharpenedGray = applyUnsharpMaskFloat(upscaledGray, width, height, reqAmt);
+      sharpeningApplied = true;
+      sharpeningAmount = reqAmt;
+    }
+  } else if (sharpenMode === 'auto' && isBlurry) {
+    const adaptiveAmt = Number(
+      Math.max(0.15, Math.min(0.38, (0.5 - preDiagnostic.estimatedEdgeSharpness) * 0.9)).toFixed(3),
+    );
+    sharpenedGray = applyUnsharpMaskFloat(upscaledGray, width, height, adaptiveAmt);
+    sharpeningApplied = true;
+    sharpeningAmount = adaptiveAmt;
+  }
+
   const polishedGray =
     resolvedSmooth > 0.05
       ? bilateralSmoothFloat(sharpenedGray, width, height, Math.min(1.1, resolvedSmooth * 1.4), 32)
       : sharpenedGray;
 
-  const smoothedRgb =
-    smoothedOrigRgb !== null
-      ? resampleRgbBilinear(smoothedOrigRgb, origW, origH, width, height)
-      : null;
+  let smoothedRgb: Uint8Array | null = null;
+  if (smoothedOrigRgb !== null) {
+    if (width === origW && height === origH) {
+      smoothedRgb = new Uint8Array(smoothedOrigRgb.length);
+      for (let i = 0; i < smoothedOrigRgb.length; i++) {
+        smoothedRgb[i] = Math.max(0, Math.min(255, Math.round(smoothedOrigRgb[i])));
+      }
+    } else {
+      smoothedRgb = resampleRgbBilinear(smoothedOrigRgb, origW, origH, width, height);
+    }
+  }
 
   // Detect 3D lighting / drop shadows / uneven shading and divide by morphological closing background
   const needsShadingNorm =
@@ -1072,8 +1168,42 @@ export function preprocessForCnc(
     isoLevel = 255 - otsuThreshold;
   }
 
-  const binaryMask = morphClose2x2(rawMask, width, height);
+  // Preserve crisp 1-px native gaps on high-res clean inputs without blind closing distortion
+  const shouldCloseMask =
+    resolvedSmooth > 0.05 || needsShadingNorm || upscaleFactor > 1.05 || longest < 900;
+  const binaryMask = shouldCloseMask ? morphClose2x2(rawMask, width, height) : rawMask;
   const edt = computeEuclideanDistanceTransform(binaryMask, width, height);
+
+  const versions: PreprocessingVersionRecord[] = [
+    ...preDiagnostic.versions,
+    {
+      id: sharpeningApplied ? 'enhanced' : 'working_grid',
+      label: sharpeningApplied ? 'Conditionally Enhanced Working Field' : 'Clean Subpixel Working Field',
+      width,
+      height,
+      scaleFactor: Number(upscaleFactor.toFixed(4)),
+      sharpenApplied: sharpeningApplied,
+      sharpenAmount: sharpeningAmount,
+      smoothingRadiusPx: resolvedSmooth,
+      purpose: 'Sub-pixel Marching Squares inkField & topological EDT grid',
+    },
+  ];
+
+  const sourceDiagnostic = {
+    ...preDiagnostic,
+    resamplingUsed,
+    resamplingReason,
+    resamplingFactor: Number(upscaleFactor.toFixed(4)),
+    enhancementApplied: {
+      sharpening: sharpeningApplied,
+      sharpeningAmount,
+      smoothing: resolvedSmooth > 0.05,
+      smoothingRadiusPx: resolvedSmooth,
+      shadingNormalized: needsShadingNorm,
+      polarityInverted: inverted,
+    },
+    versions,
+  };
 
   return {
     binaryMask,
@@ -1090,6 +1220,10 @@ export function preprocessForCnc(
     upscaleFactor,
     otsuThreshold,
     smoothingRadiusPx: resolvedSmooth,
+    sharpeningApplied,
+    sharpeningAmount,
+    polarityInverted: inverted,
+    sourceDiagnostic,
   };
 }
 

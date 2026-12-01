@@ -56,6 +56,25 @@ except ImportError:  # pragma: no cover - optional in minimal test envs
     _HAS_EZDXF = False
 
 from preprocessor import ImageSource, PreprocessResult, compute_auto_min_area_px2, preprocess_for_cnc
+from vector_document import (
+    CircleEntity,
+    ContourEntity,
+    GeometryEntity,
+    PrimitiveGeometryEntity,
+    VectorDocument,
+    VectorDocumentMetadata,
+    apply_tile_repeat_to_entities,
+    build_vector_document,
+    contour_segments_to_svg_d,
+    count_document_primitives,
+    create_circle_entity,
+    create_contour_or_compound_from_d,
+    enrich_primitive_metadata,
+    export_vector_document_to_dxf,
+    import_svg_to_vector_document,
+    resolve_world_primitives,
+    serialize_vector_document_to_svg,
+)
 
 SVG_NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG_NS)
@@ -122,6 +141,7 @@ class CncCircle:
     dashed: bool = False
     fill: str | None = None
     stroke: str | None = None
+    is_typography: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +152,7 @@ class CncPath:
     fill_rule: Literal["evenodd", "nonzero"] | None = None
     stroke: str | None = None
     dashed: bool = False
+    is_typography: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +229,9 @@ class CncVectorResult:
     centerline_svg: str | None = None
     contour_svg: str | None = None
     dual_view: dict[str, Any] | None = None
+    document: VectorDocument | None = None
+    centerline_document: VectorDocument | None = None
+    contour_document: VectorDocument | None = None
 
 
 def _fmt(val: float, decimals: int = 3) -> str:
@@ -475,6 +499,111 @@ def _collapse_corner_bevels(
     return out
 
 
+def _collapse_ortho_corner_antialiasing(
+    pts: list[Point],
+    closed: bool,
+    scale_mm: float,
+    upscale_factor: float = 1.0,
+    ortho_tol_deg: float = 3.0,
+) -> list[Point]:
+    """Collapse 1-2 segment diagonal AA corner stubs (<1.2mm/<4px, strictly <1.48mm) between H & V walls."""
+    if len(pts) < 4 or scale_mm <= 0.0:
+        return pts
+    chamfer_guard_px = 1.48 / max(1e-5, scale_mm)
+    max_diag_len_px = min(
+        chamfer_guard_px,
+        max(4.0 * upscale_factor, 1.2 / max(1e-5, scale_mm)),
+    )
+    if max_diag_len_px <= 0.5:
+        return pts
+
+    min_neighbor_len_px = max(3.0 * upscale_factor, 0.8 / max(1e-5, scale_mm))
+    sin_tol = math.sin(math.radians(ortho_tol_deg))
+    out = list(pts)
+
+    def _is_h(dx: float, dy: float, length: float) -> bool:
+        return length > 1e-6 and (abs(dy) / length) <= sin_tol
+
+    def _is_v(dx: float, dy: float, length: float) -> bool:
+        return length > 1e-6 and (abs(dx) / length) <= sin_tol
+
+    def _is_ortho_pair(ax: float, ay: float, la: float, bx: float, by: float, lb: float) -> bool:
+        return (_is_h(ax, ay, la) and _is_v(bx, by, lb)) or (_is_v(ax, ay, la) and _is_h(bx, by, lb))
+
+    def _intersect(a1: Point, a2: Point, b1: Point, b2: Point) -> Point | None:
+        d1x, d1y = a2[0] - a1[0], a2[1] - a1[1]
+        d2x, d2y = b2[0] - b1[0], b2[1] - b1[1]
+        det = d1x * d2y - d1y * d2x
+        if abs(det) < 1e-6:
+            return None
+        rx, ry = b1[0] - a1[0], b1[1] - a1[1]
+        t = (rx * d2y - ry * d2x) / det
+        return (a1[0] + t * d1x, a1[1] + t * d1y)
+
+    changed = True
+    while changed and len(out) >= 4:
+        changed = False
+        n = len(out)
+        start_i = 0 if closed else 1
+        end_i = n if closed else n - 2
+        for i in range(start_i, end_i):
+            i_prev = (i - 1) % n
+            i_next = (i + 1) % n
+            i_next2 = (i + 2) % n
+            if not closed and (i_prev < 0 or i_next2 >= n):
+                continue
+            p_prev, p0, p1, p_next2 = out[i_prev], out[i], out[i_next], out[i_next2]
+            dx1, dy1 = p0[0] - p_prev[0], p0[1] - p_prev[1]
+            l1 = math.hypot(dx1, dy1)
+            diag_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            dx2, dy2 = p_next2[0] - p1[0], p_next2[1] - p1[1]
+            l2 = math.hypot(dx2, dy2)
+            if (
+                diag_len > 1e-5
+                and diag_len < max_diag_len_px
+                and l1 >= min_neighbor_len_px
+                and l2 >= min_neighbor_len_px
+                and _is_ortho_pair(dx1, dy1, l1, dx2, dy2, l2)
+            ):
+                inter = _intersect(p_prev, p0, p1, p_next2)
+                if inter is not None:
+                    max_reach = max_diag_len_px * 2.4
+                    if (
+                        math.hypot(inter[0] - p0[0], inter[1] - p0[1]) <= max_reach
+                        and math.hypot(inter[0] - p1[0], inter[1] - p1[1]) <= max_reach
+                    ):
+                        out[i] = inter
+                        out.pop(i_next)
+                        changed = True
+                        break
+
+            if len(out) >= 5 and (closed or i_next2 + 1 < n):
+                i_next3 = (i + 3) % n
+                p_next3 = out[i_next3]
+                dx3, dy3 = p_next3[0] - p_next2[0], p_next3[1] - p_next2[1]
+                l3 = math.hypot(dx3, dy3)
+                span2 = math.hypot(p_next2[0] - p0[0], p_next2[1] - p0[1])
+                if (
+                    span2 < max_diag_len_px * 1.15
+                    and l1 >= min_neighbor_len_px
+                    and l3 >= min_neighbor_len_px
+                    and _is_ortho_pair(dx1, dy1, l1, dx3, dy3, l3)
+                ):
+                    inter = _intersect(p_prev, p0, p_next2, p_next3)
+                    if inter is not None:
+                        max_reach = max_diag_len_px * 2.8
+                        if (
+                            math.hypot(inter[0] - p0[0], inter[1] - p0[1]) <= max_reach
+                            and math.hypot(inter[0] - p_next2[0], inter[1] - p_next2[1]) <= max_reach
+                        ):
+                            out[i] = inter
+                            for r_idx in sorted((i_next, i_next2), reverse=True):
+                                out.pop(r_idx)
+                            changed = True
+                            break
+    return out
+
+
 def _weld_corner_vertices(
     pts: list[Point],
     closed: bool,
@@ -650,6 +779,7 @@ def collapse_thin_dash_loops(
     scale_mm: float,
     max_thickness_mm: float = DASH_MAX_THICKNESS_MM,
     min_aspect_ratio: float = DASH_ASPECT_RATIO_THRESHOLD,
+    max_len_mm: float = 22.0,
 ) -> tuple[list[tuple[list[Point], float]], list[list[Point]]]:
     """Collapse small narrow high-aspect closed loops into 2-point open centerline segments."""
     kept: list[tuple[list[Point], float]] = []
@@ -693,7 +823,7 @@ def collapse_thin_dash_loops(
         if (
             thick_mm < max_thickness_mm
             and aspect > min_aspect_ratio
-            and len_mm <= 22.0
+            and len_mm <= max_len_mm
             and fill_ratio >= 0.35
         ):
             mid_v = 0.5 * (min_v + max_v)
@@ -895,44 +1025,45 @@ def detect_hollow_outlined_strokes(
         if not c_list or len(c_list) > 4:
             return False
 
-        # Pattern B: nested concentric double-wall shell (0 -> 1 -> 2 where off12 <= 2.2mm)
+        # Pattern B: nested concentric double-wall shell (0 -> 1 -> 2 where c2 has no children and off12 <= 2.2mm)
         if len(c_list) == 1 and len(children_of[c_list[0]]) == 1:
             c1 = c_list[0]
             c2 = children_of[c1][0]
-            ratio01 = loops[c1][1] / max(1e-6, outer_area)
-            ratio12 = loops[c2][1] / max(1e-6, loops[c1][1])
-            if ratio01 >= HOLLOW_WALL_AREA_RATIO_MIN and ratio12 >= HOLLOW_WALL_AREA_RATIO_MIN:
-                m01, s01, _ = _measure_loop_group_offset(outer_pts, [loops[c1][0]])
-                m12, _s12, _ = _measure_loop_group_offset(loops[c1][0], [loops[c2][0]])
-                off01_mm = m01 * scale_mm
-                off12_mm = m12 * scale_mm
-                if (
-                    0.08 <= off01_mm <= HOLLOW_WALL_MAX_OFFSET_MM
-                    and 0.08 <= off12_mm <= HOLLOW_WALL_MAX_OFFSET_MM
-                    and (s01 / max(1e-5, m01)) <= 0.60
-                ):
-                    hollow_outer_indices.append(i)
-                    matched_offsets_mm.append(off01_mm)
-                    non_circular_count += 1
-                    leaf_hollow_matches += 1
-                    target = loops[c2][0]
-                    mid_pts: list[Point] = []
-                    for p in outer_pts:
-                        _, hit = _closest_point_to_loop_group(p, [target])
-                        mid_pts.append(((p[0] + hit[0]) * 0.5, (p[1] + hit[1]) * 0.5))
-                    collapsed_midlines[i] = mid_pts
-                    stack = list(c_list)
-                    while stack:
-                        idx = stack.pop()
-                        suppressed_indices.add(idx)
-                        stack.extend(children_of[idx])
-                    return True
+            if len(children_of[c2]) == 0:
+                ratio01 = loops[c1][1] / max(1e-6, outer_area)
+                ratio12 = loops[c2][1] / max(1e-6, loops[c1][1])
+                if ratio01 >= HOLLOW_WALL_AREA_RATIO_MIN and ratio12 >= HOLLOW_WALL_AREA_RATIO_MIN:
+                    m01, s01, _ = _measure_loop_group_offset(outer_pts, [loops[c1][0]])
+                    m12, _s12, _ = _measure_loop_group_offset(loops[c1][0], [loops[c2][0]])
+                    off01_mm = m01 * scale_mm
+                    off12_mm = m12 * scale_mm
+                    if (
+                        0.08 <= off01_mm <= HOLLOW_WALL_MAX_OFFSET_MM
+                        and 0.08 <= off12_mm <= HOLLOW_WALL_MAX_OFFSET_MM
+                        and (s01 / max(1e-5, m01)) <= 0.60
+                    ):
+                        hollow_outer_indices.append(i)
+                        matched_offsets_mm.append(off01_mm)
+                        non_circular_count += 1
+                        leaf_hollow_matches += 1
+                        target = loops[c2][0]
+                        mid_pts: list[Point] = []
+                        for p in outer_pts:
+                            _, hit = _closest_point_to_loop_group(p, [target])
+                            mid_pts.append(((p[0] + hit[0]) * 0.5, (p[1] + hit[1]) * 0.5))
+                        collapsed_midlines[i] = mid_pts
+                        stack = list(c_list)
+                        while stack:
+                            idx = stack.pop()
+                            suppressed_indices.add(idx)
+                            stack.extend(children_of[idx])
+                        return True
 
-        # Pattern A: outer hollow wall enclosing 1..4 leaf cavities, or single inner cavity with <=2 nested islands
+        # Pattern A: outer hollow wall enclosing 1..4 leaf cavities, or single inner cavity with <=4 nested islands/faces
         all_leaf = all(len(children_of[c_idx]) == 0 for c_idx in c_list)
         single_nested_wireframe = (
             len(c_list) == 1
-            and 1 <= len(children_of[c_list[0]]) <= 2
+            and 1 <= len(children_of[c_list[0]]) <= 4
             and all(len(children_of[sub]) <= 1 for sub in children_of[c_list[0]])
         )
         if not all_leaf and not single_nested_wireframe:
@@ -952,8 +1083,16 @@ def detect_hollow_outlined_strokes(
             rev_mm = rev_mean_px * scale_mm
             if rev_mm < 0.08 or rev_mm > HOLLOW_WALL_MAX_OFFSET_MM:
                 return False
-        elif max_px * scale_mm > HOLLOW_WALL_MAX_OFFSET_MM * 2.2:
-            return False
+        else:
+            if max_px * scale_mm > HOLLOW_WALL_MAX_OFFSET_MM * 2.2:
+                return False
+            for c_idx in c_list:
+                rev_mean_px, _, rev_max_px = _measure_loop_group_offset(loops[c_idx][0], [outer_pts])
+                if (
+                    rev_mean_px * scale_mm > HOLLOW_WALL_MAX_OFFSET_MM
+                    or rev_max_px * scale_mm > HOLLOW_WALL_MAX_OFFSET_MM * 2.2
+                ):
+                    return False
 
         outer_circ = _loop_circularity_pts(outer_pts, outer_area)
         inner_circ = _loop_circularity_pts(loops[c_list[0]][0], loops[c_list[0]][1]) if len(c_list) == 1 else 0.0
@@ -1022,16 +1161,91 @@ def detect_hollow_outlined_strokes(
     }
 
 
+def _detect_horizontal_text_row_indices(
+    loops_meta: list[tuple[float, float, float, float, bool]],
+    scale_mm: float,
+    upscale_factor: float = 1.0,
+) -> set[int]:
+    """Detect >=3 horizontally aligned character bounding boxes sharing height/baseline so text rows survive."""
+    protected: set[int] = set()
+    if len(loops_meta) < 3 or scale_mm <= 0.0:
+        return protected
+
+    min_glyph_h_px = max(4.0 * upscale_factor, 0.55 / max(1e-5, scale_mm))
+    max_glyph_h_mm = 45.0
+    max_glyph_w_mm = 45.0
+
+    cands: list[tuple[int, float, float, float, float, float, float, float, float]] = []
+    for i, (min_x, max_x, min_y, max_y, is_outer) in enumerate(loops_meta):
+        if not is_outer:
+            continue
+        w = max_x - min_x
+        h = max_y - min_y
+        if h < min_glyph_h_px or h * scale_mm > max_glyph_h_mm or w * scale_mm > max_glyph_w_mm:
+            continue
+        aspect = w / max(1e-5, h)
+        if aspect < 0.08 or aspect > 2.8:
+            continue
+        cands.append((i, min_x, max_x, min_y, max_y, w, h, 0.5 * (min_x + max_x), 0.5 * (min_y + max_y)))
+
+    if len(cands) < 3:
+        return protected
+    cands.sort(key=lambda c: c[1])
+    visited = [False] * len(cands)
+
+    def _row_ok(a: tuple[int, float, float, float, float, float, float, float, float], b: tuple[int, float, float, float, float, float, float, float, float]) -> bool:
+        h_min = min(a[6], b[6])
+        h_max = max(a[6], b[6])
+        if h_max / max(1e-5, h_min) > 1.85:
+            return False
+        if abs(a[8] - b[8]) > h_max * 0.55 and abs(a[4] - b[4]) > h_max * 0.35:
+            return False
+        return True
+
+    for i in range(len(cands)):
+        if visited[i]:
+            continue
+        cluster: list[int] = []
+        queue = [i]
+        visited[i] = True
+        while queue:
+            cur_i = queue.pop()
+            cur = cands[cur_i]
+            cluster.append(cur[0])
+            for j in range(len(cands)):
+                if visited[j]:
+                    continue
+                cand = cands[j]
+                if not _row_ok(cur, cand):
+                    continue
+                x_gap = max(0.0, max(cur[1], cand[1]) - min(cur[2], cand[2]))
+                x_ov = max(0.0, min(cur[2], cand[2]) - max(cur[1], cand[1]))
+                if x_ov > min(cur[5], cand[5]) * 0.65:
+                    continue
+                if x_gap <= max(cur[6], cand[6]) * 2.5:
+                    visited[j] = True
+                    queue.append(j)
+        if len(cluster) >= 3:
+            protected.update(cluster)
+    return protected
+
+
 def is_micro_feature_loop(
     pts: list[Point],
     area: float,
     scale_mm: float,
     is_outer: bool,
     has_larger_outer: bool = False,
+    is_protected_text: bool = False,
+    parent_stroke_mm: float | None = None,
+    is_hollow_text: bool = False,
 ) -> bool:
-    """Small-Glyph / Micro-Feature Guard filtering micro-fragments below MIN_MICRO_FEATURE_MM2 or MIN_STROKE_MM."""
+    """Small-Glyph / Micro-Feature Guard filtering micro-fragments while protecting text-row glyphs & >=0.35mm counters."""
     if len(pts) < 3 or scale_mm <= 0.0:
         return True
+    if is_protected_text and is_outer:
+        return False
+
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     perim_px = sum(
@@ -1045,6 +1259,17 @@ def is_micro_feature_loop(
     stroke_thick_mm = (2.0 * area_mm2) / perim_mm if perim_mm > 1e-6 else 0.0
 
     if not is_outer:
+        if is_protected_text:
+            equiv_diam_mm = 2.0 * math.sqrt(max(0.0, area_mm2) / math.pi)
+            min_dim_mm = min(bw_mm, bh_mm)
+            if equiv_diam_mm < 0.35 or min_dim_mm < 0.35:
+                return True
+            if is_hollow_text and has_larger_outer and max(bw_mm, bh_mm) <= 3.6 and min_dim_mm <= 2.2 and area_mm2 < 3.6:
+                return True
+            if parent_stroke_mm is not None and parent_stroke_mm < 0.6:
+                return equiv_diam_mm < 0.35 or min_dim_mm < 0.35
+            return False
+
         if (
             area_mm2 < MIN_MICRO_FEATURE_MM2
             or min(bw_mm, bh_mm) < MIN_STROKE_MM * 1.6
@@ -1077,6 +1302,105 @@ def simplify_small_glyph_eps(
     if area_mm2 < 16.0 or max_dim_mm < 6.0:
         return max(base_eps_px, 0.14 / max(1e-5, scale_mm))
     return base_eps_px
+
+
+def collapse_hollow_skeleton_loops(
+    closed_loops: list[tuple[list[Point], float]],
+    scale_mm: float,
+) -> list[tuple[list[Point], float]]:
+    """Collapse twin concentric skeleton loops within HOLLOW_WALL_MAX_OFFSET_MM into single centerlines."""
+    if len(closed_loops) < 2:
+        return closed_loops
+    sorted_loops = sorted(closed_loops, key=lambda item: item[1], reverse=True)
+    dropped = [False] * len(sorted_loops)
+    out: list[tuple[list[Point], float]] = []
+
+    for i, (outer_pts, outer_area) in enumerate(sorted_loops):
+        if dropped[i]:
+            continue
+        merged_pts: list[Point] | None = None
+        for j in range(i + 1, len(sorted_loops)):
+            if dropped[j]:
+                continue
+            inner_pts, inner_area = sorted_loops[j]
+            ratio = inner_area / max(1e-6, outer_area)
+            if ratio < HOLLOW_WALL_AREA_RATIO_MIN:
+                continue
+            mean_px, std_px, _ = _measure_loop_group_offset(inner_pts, [outer_pts], sample_count=32)
+            mean_mm = mean_px * scale_mm
+            if 0.05 <= mean_mm <= HOLLOW_WALL_MAX_OFFSET_MM and (std_px / max(1e-5, mean_px)) <= 0.60:
+                dropped[j] = True
+                merged_pts = []
+                for p in outer_pts:
+                    _, hit = _closest_point_to_loop_group(p, [inner_pts])
+                    merged_pts.append(((p[0] + hit[0]) * 0.5, (p[1] + hit[1]) * 0.5))
+                break
+        if merged_pts is not None:
+            out.append((merged_pts, _polygon_area(merged_pts)))
+        else:
+            out.append((outer_pts, outer_area))
+    return out
+
+
+def collapse_line_art_double_wall_loops(
+    loops: list[tuple[list[Point], float, bool, int]],
+    scale_mm: float,
+    stroke_width_mm: float,
+) -> tuple[set[int], dict[int, list[Point]]]:
+    """Collapse paired outer+inner ink stroke rings in CAD line-art Contour View."""
+    suppressed_indices: set[int] = set()
+    collapsed_midlines: dict[int, list[Point]] = {}
+    if len(loops) < 2 or scale_mm <= 0.0:
+        return suppressed_indices, collapsed_midlines
+
+    children_of: list[list[int]] = [[] for _ in range(len(loops))]
+    for i, (_pts, _area, _is_outer, parent_idx) in enumerate(loops):
+        if 0 <= parent_idx < len(loops):
+            children_of[parent_idx].append(i)
+
+    max_ink_wall_mm = min(4.0, max(HOLLOW_WALL_MAX_OFFSET_MM, stroke_width_mm * 1.85))
+    for i, (outer_pts, outer_area, outer_is_outer, _parent_idx) in enumerate(loops):
+        if i in suppressed_indices or len(children_of[i]) != 1:
+            continue
+        c_idx = children_of[i][0]
+        if c_idx in suppressed_indices:
+            continue
+        inner_pts, inner_area, _c_outer, _c_parent = loops[c_idx]
+        area_ratio = inner_area / max(1e-6, outer_area)
+        min_ratio = 0.45 if outer_is_outer else 0.30
+        if area_ratio < min_ratio:
+            continue
+
+        m_oi, s_oi, _ = _measure_loop_group_offset(outer_pts, [inner_pts])
+        m_io, s_io, _ = _measure_loop_group_offset(inner_pts, [outer_pts])
+        mean_mm = m_oi * scale_mm
+        rev_mean_mm = m_io * scale_mm
+        rel_std = s_oi / max(1e-5, m_oi)
+        rev_rel_std = s_io / max(1e-5, m_io)
+        if (
+            mean_mm < 0.08
+            or mean_mm > max_ink_wall_mm
+            or rev_mean_mm < 0.08
+            or rev_mean_mm > max_ink_wall_mm
+            or rel_std > 0.45
+            or rev_rel_std > 0.45
+        ):
+            continue
+
+        grand_children = children_of[c_idx]
+        if not outer_is_outer and grand_children:
+            m_grand, _, _ = _measure_loop_group_offset(inner_pts, [loops[g][0] for g in grand_children])
+            if m_grand * scale_mm <= max(mean_mm * 1.6, max_ink_wall_mm * 0.9):
+                continue
+
+        suppressed_indices.add(c_idx)
+        mid_pts: list[Point] = []
+        for p in outer_pts:
+            _, hit = _closest_point_to_loop_group(p, [inner_pts])
+            mid_pts.append(((p[0] + hit[0]) * 0.5, (p[1] + hit[1]) * 0.5))
+        collapsed_midlines[i] = mid_pts
+
+    return suppressed_indices, collapsed_midlines
 
 
 def classify_line_art_vs_fill(
@@ -2476,43 +2800,391 @@ def _build_path_with_arcs(
     )
     min_neighbor_len_px = max(6.0 * upscale_factor, 1.5 / max(1e-5, scale_mm))
 
-    if not arc_spans:
-        poly = _approx_poly_dp(oriented_raw, closed=closed, epsilon=epsilon_px)
-        poly = _merge_collinear_segments(
-            poly,
-            closed=closed,
-            max_angle_deg=4.5 if not allow_beziers else 3.0,
-            max_dev_px=max(2.0, 1.0 * upscale_factor) if not allow_beziers else max(1.6, 0.9 * upscale_factor),
-        )
-        poly = _collapse_corner_bevels(
-            poly,
-            closed=closed,
-            max_bevel_len_px=max(5.0, 3.0 * upscale_factor),
-            min_neighbor_len_px=max(10.0, 5.0 * upscale_factor),
-        )
+def _fit_cad_non_arc_span(
+    seg: list[Point],
+    closed: bool,
+    epsilon_px: float,
+    upscale_factor: float,
+    angle_snap: bool,
+    desired_winding: Literal["ccw", "cw"] | None = None,
+    scale_mm: float = 0.1,
+) -> tuple[Point, list[tuple[Literal["L", "C", "A"], list[Any]]]]:
+    if len(seg) < 2:
+        return (seg[0] if seg else (0.0, 0.0)), []
+
+    straight_tol = max(2.6, 1.05 * upscale_factor)
+    bezier_err_px = max(0.7, 0.3 * upscale_factor)
+    cad_corner_win = max(4.0, min(22.0, 4.5 * upscale_factor))
+    corners = _find_sharp_corners(seg, angle_threshold_deg=26.0, closed=closed, window_px_override=cad_corner_win)
+
+    dp_poly = _approx_poly_dp(seg, closed=closed, epsilon=epsilon_px)
+    dp_poly = _merge_collinear_segments(dp_poly, closed=closed, max_angle_deg=3.0, max_dev_px=max(1.6, 0.7 * upscale_factor))
+    dp_poly = _collapse_corner_bevels(
+        dp_poly,
+        closed=closed,
+        max_bevel_len_px=max(4.0, 2.5 * upscale_factor),
+        min_neighbor_len_px=max(8.0, 5.0 * upscale_factor),
+    )
+    if angle_snap:
+        dp_poly = _collapse_ortho_corner_antialiasing(dp_poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+    if closed:
+        dp_poly = _remove_self_intersections(dp_poly)
+        if desired_winding:
+            dp_poly = _ensure_winding_order(dp_poly, desired_winding)
+
+    dp_vert_count = len(dp_poly)
+    if 2 <= dp_vert_count <= max(24, round(len(seg) * 0.25)):
+        snapped_poly = _snap_cad_angles(_snap_orthogonal_45(dp_poly, closed=closed), closed=closed, tol_deg=1.5) if angle_snap else dp_poly
         if angle_snap:
-            poly = _snap_cad_angles(poly, closed=closed, tol_deg=1.5)
-            poly = _merge_collinear_segments(poly, closed=closed, max_angle_deg=2.0, max_dev_px=max(1.2, 0.5 * upscale_factor))
-        poly = _weld_corner_vertices(poly, closed=closed, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
-        poly = snap_sharp_apex_intersections(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
-        if closed:
-            poly = _remove_self_intersections(poly)
-            if desired_winding:
-                poly = _ensure_winding_order(poly, desired_winding)
+            snapped_poly = _collapse_ortho_corner_antialiasing(snapped_poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+        poly_closed = [*snapped_poly, snapped_poly[0]] if (closed and len(snapped_poly) >= 3) else snapped_poly
+        poly_err = _max_polyline_deviation(seg, poly_closed)
+        min_turn, max_turn = 180.0, 0.0
+        v_cnt = len(snapped_poly)
+        lim = v_cnt if closed else v_cnt - 1
+        for k in range(0 if closed else 1, lim):
+            pa, pb, pc = snapped_poly[(k - 1) % v_cnt], snapped_poly[k], snapped_poly[(k + 1) % v_cnt]
+            v1x, v1y = pb[0] - pa[0], pb[1] - pa[1]
+            v2x, v2y = pc[0] - pb[0], pc[1] - pb[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 > 1e-4 and l2 > 1e-4:
+                cos_t = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                turn = math.degrees(math.acos(cos_t))
+                min_turn = min(min_turn, turn)
+                max_turn = max(max_turn, turn)
+        is_mech_poly = (
+            dp_vert_count <= 2
+            or (
+                len(corners) >= 2
+                and dp_vert_count <= len(corners) + (2 if closed else 3)
+                and max_turn >= 30.0
+                and min_turn >= 24.0
+            )
+            or (
+                closed
+                and 3 <= dp_vert_count <= 12
+                and poly_err <= max(2.6, 1.15 * upscale_factor)
+                and max_turn >= 45.0
+                and min_turn >= 28.0
+            )
+        )
+        if poly_err <= max(4.4, 1.45 * upscale_factor) and is_mech_poly:
+            welded = _weld_corner_vertices(
+                snapped_poly,
+                closed=closed,
+                max_micro_len_px=max(4.0, 3.6 * upscale_factor),
+                min_neighbor_len_px=max(6.0 * upscale_factor, 12.0),
+            )
+            return welded[0], [("L", [p]) for p in welded[1:]]
 
+    corners_arr = corners if closed else [0, *corners, len(seg) - 1]
+    dedup_corners = sorted(set(corners_arr))
+
+    if closed and not dedup_corners:
+        ordered = _ensure_winding_order(seg, desired_winding) if desired_winding else seg
+        n_o = len(ordered)
+        half = n_o // 2
+        k_span = max(1, min(4, n_o // 12))
+        t0 = _unit_vec(ordered[k_span][0] - ordered[n_o - k_span][0], ordered[k_span][1] - ordered[n_o - k_span][1])
+        t_half = _unit_vec(
+            ordered[(half + k_span) % n_o][0] - ordered[(half - k_span) % n_o][0],
+            ordered[(half + k_span) % n_o][1] - ordered[(half - k_span) % n_o][1],
+        )
+        h1 = ordered[: half + 1]
+        h2 = [*ordered[half:], ordered[0]]
+        return ordered[0], (
+            _fit_contour_segment(h1, bezier_err_px, 0, 6, (t0, (-t_half[0], -t_half[1])))
+            + _fit_contour_segment(h2, bezier_err_px, 0, 6, (t_half, (-t0[0], -t0[1])))
+        )
+
+    span_count = len(dedup_corners) if closed else len(dedup_corners) - 1
+    all_straight = True
+    for s in range(span_count):
+        a = dedup_corners[s]
+        b = dedup_corners[(s + 1) % len(dedup_corners)]
+        sub = (seg[a:] + seg[: b + 1]) if (closed and b <= a) else seg[a : b + 1]
+        if len(sub) > 2:
+            max_d = max((_perpendicular_distance(sub[k], sub[0], sub[-1]) for k in range(1, len(sub) - 1)), default=0.0)
+            if max_d > straight_tol:
+                all_straight = False
+                break
+
+    if all_straight and len(dp_poly) >= 2:
+        snapped = _snap_cad_angles(_snap_orthogonal_45(dp_poly, closed=closed), closed=closed, tol_deg=1.5) if angle_snap else dp_poly
+        if angle_snap:
+            snapped = _collapse_ortho_corner_antialiasing(snapped, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+            snapped = _merge_collinear_segments(snapped, closed=closed, max_angle_deg=2.0, max_dev_px=max(0.85, 0.35 * upscale_factor))
+        return snapped[0], [("L", [p]) for p in snapped[1:]]
+
+    ops: list[tuple[Literal["L", "C", "A"], list[Any]]] = []
+    start_pt = seg[dedup_corners[0]]
+    for s in range(span_count):
+        a = dedup_corners[s]
+        b = dedup_corners[(s + 1) % len(dedup_corners)]
+        sub = (seg[a:] + seg[: b + 1]) if (closed and b <= a) else seg[a : b + 1]
+        if len(sub) < 2:
+            continue
+        max_d = max((_perpendicular_distance(sub[k], sub[0], sub[-1]) for k in range(1, len(sub) - 1)), default=0.0)
+        if max_d <= straight_tol:
+            ops.append(("L", [sub[-1]]))
+        else:
+            ops.extend(_fit_contour_segment(sub, bezier_err_px, 0, 6))
+    return start_pt, ops
+
+
+def _build_path_with_arcs(
+    raw_pts: list[Point],
+    closed: bool,
+    scale_mm: float,
+    epsilon_px: float,
+    upscale_factor: float = 1.0,
+    angle_snap: bool = True,
+    desired_winding: Literal["ccw", "cw"] | None = None,
+    allow_beziers: bool = True,
+) -> tuple[str, int, int, int, list[Point] | None]:
+    """Simplify chain into straight L/H/V + tangent-enforced A arcs (+ optional G1 Beziers)."""
+    oriented_raw = _ensure_winding_order(raw_pts, desired_winding) if (closed and desired_winding) else raw_pts
+    sharp_win = max(4.0, min(18.0, 4.0 * upscale_factor))
+    raw_sharp_corners = (
+        _find_sharp_corners(oriented_raw, angle_threshold_deg=35.0, closed=closed, window_px_override=sharp_win)
+        if len(oriented_raw) >= 8
+        else []
+    )
+
+    corner_bounds: list[int] = []
+    if closed and raw_sharp_corners:
+        c0 = raw_sharp_corners[0]
+        rot = oriented_raw[c0:] + oriented_raw[:c0]
+        pts_work = [*rot, rot[0]]
+        orig_n = len(oriented_raw)
+        corner_bounds = [*sorted((c - c0) % orig_n for c in raw_sharp_corners), orig_n]
+    else:
+        pts_work = _rotate_closed_for_arcs(oriented_raw) if closed else oriented_raw
+        if closed and len(pts_work) >= 3:
+            pts_work = [*pts_work, pts_work[0]]
+        if not closed and raw_sharp_corners:
+            corner_bounds = sorted({0, *raw_sharp_corners, len(pts_work) - 1})
+
+    n = len(pts_work)
+    if n < 2:
+        return "", 0, 0, 0, None
+
+    min_radius_px = max(12.0, 5.0 * upscale_factor)
+    corner_arc_err_px = min(2.8 * upscale_factor, max(0.95 * upscale_factor, 0.08 / max(1e-5, scale_mm)))
+    arc_spans: list[tuple[int, int, float, float, float, float | None]] = []
+
+    if len(corner_bounds) >= 2:
+        for cb in range(len(corner_bounds) - 1):
+            a, b = corner_bounds[cb], corner_bounds[cb + 1]
+            hit = _fit_open_arc_between_corners(pts_work, a, b, min_radius_px, corner_arc_err_px, upscale_factor)
+            if hit is not None:
+                arc_spans.append((hit[0], hit[1], hit[2], hit[3], hit[4], hit[5]))
+
+    if not arc_spans:
+        base_seed = max(24, round(12.0 * upscale_factor))
+        seed_spans = (base_seed * 3, base_seed * 2, base_seed)
+        i = 0
+        while i < n - 14:
+            probe_end = min(n - 1, i + base_seed)
+            pa, pb = pts_work[i], pts_work[probe_end]
+            probe_sagitta = max((_perpendicular_distance(pts_work[k], pa, pb) for k in range(i + 1, probe_end)), default=0.0)
+            if probe_sagitta < 0.45 and i + base_seed * 2 < n:
+                pc = pts_work[i + base_seed * 2]
+                wide_sagitta = max((_perpendicular_distance(pts_work[k], pa, pc) for k in range(i + 1, i + base_seed * 2, 2)), default=0.0)
+                if wide_sagitta < 0.7:
+                    i += base_seed
+                    continue
+
+            wide_end = min(n, i + base_seed)
+            init_fit: tuple[float, float, float, float] | None = None
+            for span_len in seed_spans:
+                if i + span_len > n and span_len > base_seed:
+                    continue
+                cand_end = min(n, i + span_len)
+                seg_cand = pts_work[i:cand_end]
+                if len(seg_cand) < 14:
+                    continue
+                fit = fit_circle_taubin(seg_cand)
+                if (
+                    fit is not None
+                    and fit[2] >= min_radius_px
+                    and fit[3] <= min(2.2, max(1.3, fit[2] * 0.02))
+                    and (probe_sagitta >= 0.45 or len(seg_cand) >= 24)
+                    and _is_smooth_circular_arc(seg_cand, fit[0], fit[1], fit[2], 5.0, False, min_radius_px)
+                ):
+                    wide_end, init_fit = cand_end, fit
+                    break
+
+            if init_fit is None:
+                i += 8 if probe_sagitta < 0.45 else 3
+                continue
+
+            def _expand_arc_from(start_at: int, initial_end: int, initial_fit: tuple[float, float, float, float]):
+                cur_end = initial_end
+                cur_fit = initial_fit
+                step_end = cur_end + 12
+                while step_end <= n:
+                    seg = pts_work[start_at:step_end]
+                    fit = fit_circle_taubin(seg)
+                    if (
+                        fit is not None
+                        and fit[2] >= min_radius_px
+                        and fit[3] <= min(3.5, max(2.0, fit[2] * 0.018))
+                        and _is_smooth_circular_arc(seg, fit[0], fit[1], fit[2], 5.0, False, min_radius_px)
+                    ):
+                        cur_end, cur_fit = step_end, fit
+                        if step_end == n:
+                            break
+                        step_end = min(n, step_end + 12)
+                    else:
+                        break
+                while cur_end < n:
+                    seg = pts_work[start_at : cur_end + 1]
+                    fit = fit_circle_taubin(seg)
+                    if (
+                        fit is not None
+                        and fit[2] >= min_radius_px
+                        and fit[3] <= min(3.5, max(2.0, fit[2] * 0.018))
+                        and _is_smooth_circular_arc(seg, fit[0], fit[1], fit[2], 5.0, False, min_radius_px)
+                    ):
+                        cur_end += 1
+                        cur_fit = fit
+                    else:
+                        break
+                return cur_end, cur_fit
+
+            best_start = i
+            best_end, best_fit = _expand_arc_from(i, wide_end, init_fit)
+            if best_end < n:
+                max_shift = min(round(14.0 * upscale_factor), int((best_end - i) * 0.45))
+                for shift in range(4, max_shift + 1, 4):
+                    cand_start = i + shift
+                    if best_end - cand_start < 14:
+                        break
+                    seed_end = min(n, max(best_end, cand_start + base_seed))
+                    seed_seg = pts_work[cand_start:seed_end]
+                    seed_fit = fit_circle_taubin(seed_seg)
+                    if (
+                        seed_fit is not None
+                        and seed_fit[2] >= min_radius_px
+                        and seed_fit[3] <= min(2.4, max(1.35, seed_fit[2] * 0.02))
+                        and _is_smooth_circular_arc(seed_seg, seed_fit[0], seed_fit[1], seed_fit[2], 5.0, False, min_radius_px)
+                    ):
+                        cand_end, cand_fit = _expand_arc_from(cand_start, seed_end, seed_fit)
+                        if cand_end > best_end + max(8, round(6.0 * upscale_factor)):
+                            best_start, best_end, best_fit = cand_start, cand_end, cand_fit
+
+            final_seg = pts_work[best_start:best_end]
+            p0_f, p1_f = final_seg[0], final_seg[-1]
+            sweep_approx = (
+                math.degrees(2.0 * math.asin(min(1.0, math.hypot(p1_f[0] - p0_f[0], p1_f[1] - p0_f[1]) / (2.0 * best_fit[2]))))
+                if best_fit[2] > 1.0
+                else 0.0
+            )
+            tight_enough = sweep_approx >= 85.0 or best_fit[3] <= min(1.65, best_fit[2] * 0.011)
+            if tight_enough and _is_smooth_circular_arc(final_seg, best_fit[0], best_fit[1], best_fit[2], 40.0, True, min_radius_px):
+                arc_spans.append((best_start, best_end - 1, best_fit[0], best_fit[1], best_fit[2], None))
+                i = best_end - 1
+            else:
+                i += 3
+
+        if len(arc_spans) >= 2:
+            m = 0
+            while m < len(arc_spans) - 1:
+                s1 = arc_spans[m]
+                s2 = arc_spans[m + 1]
+                if s2[0] - s1[1] <= 4:
+                    max_trim = min(round(8.0 * upscale_factor), int((s1[1] - s1[0]) * 0.2))
+                    trim_opts = []
+                    for t in (0, 4, 8, max_trim):
+                        if t <= max_trim and t not in trim_opts:
+                            trim_opts.append(t)
+                    merged_fit = None
+                    for t_a in trim_opts:
+                        for t_b in trim_opts:
+                            cs = s1[0] + t_a
+                            ce = s2[1] - t_b
+                            if ce - cs < 16:
+                                continue
+                            seg = pts_work[cs : ce + 1]
+                            fit = fit_circle_taubin(seg)
+                            if (
+                                fit is not None
+                                and fit[2] >= min_radius_px
+                                and fit[3] <= min(3.5, max(2.0, fit[2] * 0.022))
+                                and _is_smooth_circular_arc(seg, fit[0], fit[1], fit[2], 40.0, True, min_radius_px)
+                            ):
+                                merged_fit = (cs, ce, fit[0], fit[1], fit[2], None)
+                                break
+                        if merged_fit is not None:
+                            break
+                    if merged_fit is not None:
+                        arc_spans[m : m + 2] = [merged_fit]
+                        continue
+                m += 1
+
+    max_micro_len_px = max(
+        0.35 / max(1e-5, scale_mm),
+        min(0.85 / max(1e-5, scale_mm), 5.2 * upscale_factor),
+    )
+    min_neighbor_len_px = max(6.0 * upscale_factor, 1.5 / max(1e-5, scale_mm))
+
+    if not arc_spans:
         if not allow_beziers:
+            poly = _approx_poly_dp(oriented_raw, closed=closed, epsilon=epsilon_px)
+            poly = _merge_collinear_segments(
+                poly,
+                closed=closed,
+                max_angle_deg=4.5,
+                max_dev_px=max(2.0, 1.0 * upscale_factor),
+            )
+            poly = _collapse_corner_bevels(
+                poly,
+                closed=closed,
+                max_bevel_len_px=max(5.0, 3.0 * upscale_factor),
+                min_neighbor_len_px=max(10.0, 5.0 * upscale_factor),
+            )
+            if angle_snap:
+                poly = _collapse_ortho_corner_antialiasing(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+                poly = _snap_cad_angles(poly, closed=closed, tol_deg=1.5)
+                poly = _collapse_ortho_corner_antialiasing(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+                poly = _merge_collinear_segments(poly, closed=closed, max_angle_deg=2.0, max_dev_px=max(1.2, 0.5 * upscale_factor))
+            poly = _weld_corner_vertices(poly, closed=closed, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
+            poly = snap_sharp_apex_intersections(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+            if closed:
+                poly = _remove_self_intersections(poly)
+                if desired_winding:
+                    poly = _ensure_winding_order(poly, desired_winding)
             d_poly, l_cnt = _polygon_to_path_d(poly, scale_mm, closed, decimals=3)
             return d_poly, 0, 0, l_cnt, poly
 
-        poly_closed = [*poly, poly[0]] if (closed and len(poly) >= 3) else poly
-        poly_err = _max_polyline_deviation(oriented_raw, poly_closed)
-        corners = _find_sharp_corners(oriented_raw, angle_threshold_deg=25.0) if closed else []
-        if len(poly) <= 2 or (poly_err <= max(4.4, 1.45 * upscale_factor) and (corners or not closed)):
+        start_pt, ops = _fit_cad_non_arc_span(
+            oriented_raw,
+            closed=closed,
+            epsilon_px=epsilon_px,
+            upscale_factor=upscale_factor,
+            angle_snap=angle_snap,
+            desired_winding=desired_winding,
+            scale_mm=scale_mm,
+        )
+        if not ops:
+            return "", 0, 0, 0, None
+        if all(op[0] == "L" for op in ops):
+            poly = [start_pt, *[op[1][0] for op in ops]]
+            if closed and len(poly) >= 4 and math.hypot(poly[-1][0] - poly[0][0], poly[-1][1] - poly[0][1]) <= 1.0:
+                poly.pop()
+            if angle_snap:
+                poly = _collapse_ortho_corner_antialiasing(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+            poly = _weld_corner_vertices(poly, closed=closed, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
+            poly = snap_sharp_apex_intersections(poly, closed=closed, scale_mm=scale_mm, upscale_factor=upscale_factor)
+            if closed:
+                poly = _remove_self_intersections(poly)
+                if desired_winding:
+                    poly = _ensure_winding_order(poly, desired_winding)
             d_poly, l_cnt = _polygon_to_path_d(poly, scale_mm, closed, decimals=3)
             return d_poly, 0, 0, l_cnt, poly
 
-        ops = _fit_contour_segment(oriented_raw, max_error_px=max(0.7, 0.3 * upscale_factor), depth=0, max_depth=6)
-        cur_fx, cur_fy = _fmt(oriented_raw[0][0] * scale_mm), _fmt(oriented_raw[0][1] * scale_mm)
+        cur_fx, cur_fy = _fmt(start_pt[0] * scale_mm), _fmt(start_pt[1] * scale_mm)
         cmds = [f"M{cur_fx} {cur_fy}"]
         b_cnt = l_cnt = 0
         for kind, args in ops:
@@ -2520,7 +3192,12 @@ def _build_path_with_arcs(
                 nx, ny = _fmt(args[0][0] * scale_mm), _fmt(args[0][1] * scale_mm)
                 if nx == cur_fx and ny == cur_fy:
                     continue
-                cmds.append(f"L{nx} {ny}")
+                if ny == cur_fy:
+                    cmds.append(f"H{nx}")
+                elif nx == cur_fx:
+                    cmds.append(f"V{ny}")
+                else:
+                    cmds.append(f"L{nx} {ny}")
                 cur_fx, cur_fy = nx, ny
                 l_cnt += 1
             else:
@@ -2535,29 +3212,39 @@ def _build_path_with_arcs(
         return "".join(cmds), 0, b_cnt, l_cnt, None
 
     straight_pieces: list[list[Point]] = []
+    raw_pieces: list[list[Point]] = []
     cursor = 0
     for start_idx, end_idx, _cx, _cy, _r, _sw in arc_spans:
         if start_idx > cursor:
-            seg_poly = _approx_poly_dp(pts_work[cursor : start_idx + 1], closed=False, epsilon=epsilon_px)
+            sl = pts_work[cursor : start_idx + 1]
+            raw_pieces.append(sl)
+            seg_poly = _approx_poly_dp(sl, closed=False, epsilon=epsilon_px)
             seg_poly = _merge_collinear_segments(seg_poly, closed=False, max_angle_deg=2.0, max_dev_px=max(0.85, 0.35 * upscale_factor))
             if angle_snap:
+                seg_poly = _collapse_ortho_corner_antialiasing(seg_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
                 seg_poly = _snap_cad_angles(_snap_orthogonal_45(seg_poly, closed=False), closed=False, tol_deg=1.5)
+                seg_poly = _collapse_ortho_corner_antialiasing(seg_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
             seg_poly = _weld_corner_vertices(seg_poly, closed=False, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
             seg_poly = snap_sharp_apex_intersections(seg_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
         else:
+            raw_pieces.append([pts_work[cursor]])
             seg_poly = [pts_work[cursor]]
         straight_pieces.append(seg_poly)
         cursor = end_idx
 
     if cursor < n - 1:
-        tail_poly = _approx_poly_dp(pts_work[cursor:], closed=False, epsilon=epsilon_px)
+        raw_tail = pts_work[cursor:]
+        tail_poly = _approx_poly_dp(raw_tail, closed=False, epsilon=epsilon_px)
         tail_poly = _merge_collinear_segments(tail_poly, closed=False, max_angle_deg=2.0, max_dev_px=max(0.85, 0.35 * upscale_factor))
         if angle_snap and len(tail_poly) >= 2:
+            tail_poly = _collapse_ortho_corner_antialiasing(tail_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
             tail_poly = _snap_cad_angles(_snap_orthogonal_45(tail_poly, closed=False), closed=False, tol_deg=1.5)
+            tail_poly = _collapse_ortho_corner_antialiasing(tail_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
         if len(tail_poly) >= 4:
             tail_poly = _weld_corner_vertices(tail_poly, closed=False, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
             tail_poly = snap_sharp_apex_intersections(tail_poly, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
     else:
+        raw_tail = [pts_work[-1]]
         tail_poly = [pts_work[-1]]
 
     if (
@@ -2570,13 +3257,17 @@ def _build_path_with_arcs(
         joined = [*tail_poly[:-1], *straight_pieces[0]]
         joined = _merge_collinear_segments(joined, closed=False, max_angle_deg=3.0, max_dev_px=max(1.2, 0.5 * upscale_factor))
         if angle_snap and len(joined) >= 2:
+            joined = _collapse_ortho_corner_antialiasing(joined, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
             joined = _snap_cad_angles(_snap_orthogonal_45(joined, closed=False), closed=False, tol_deg=1.5)
+            joined = _collapse_ortho_corner_antialiasing(joined, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
             joined = _merge_collinear_segments(joined, closed=False, max_angle_deg=2.0, max_dev_px=max(0.85, 0.35 * upscale_factor))
         if len(joined) >= 4:
             joined = _weld_corner_vertices(joined, closed=False, max_micro_len_px=max_micro_len_px, min_neighbor_len_px=min_neighbor_len_px)
             joined = snap_sharp_apex_intersections(joined, closed=False, scale_mm=scale_mm, upscale_factor=upscale_factor)
         straight_pieces[0] = joined
+        raw_pieces[0] = [*raw_tail[:-1], *raw_pieces[0]]
         tail_poly = [joined[0]]
+        raw_tail = [raw_tail[0]]
 
     adj_arcs: list[tuple[Point, Point, float, float, float, int, int]] = []
     for idx, (start_idx, end_idx, cx_arc, cy_arc, r, total_sweep) in enumerate(arc_spans):
@@ -2609,10 +3300,15 @@ def _build_path_with_arcs(
 
         if len(in_seg) >= 2:
             in_seg[-1] = p_s
+            raw_pieces[idx][-1] = p_s
         elif closed and idx == 0 and len(tail_poly) >= 2:
             tail_poly[-1] = p_s
         if len(out_seg) >= 2:
             out_seg[0] = p_e
+            if idx + 1 < len(raw_pieces):
+                raw_pieces[idx + 1][0] = p_e
+            else:
+                raw_tail[0] = p_e
         elif closed and idx == len(arc_spans) - 1 and len(straight_pieces[0]) >= 2:
             straight_pieces[0][0] = p_e
 
@@ -2634,6 +3330,7 @@ def _build_path_with_arcs(
     cmds = [f"M{cur_fx} {cur_fy}"]
     line_count = 0
     arc_count = 0
+    bezier_count = 0
 
     def _push_pt(pt: Point) -> None:
         nonlocal cur_fx, cur_fy, line_count
@@ -2649,9 +3346,30 @@ def _build_path_with_arcs(
         cur_fx, cur_fy = nx, ny
         line_count += 1
 
+    def _emit_non_arc_piece(raw_piece: list[Point], poly_piece: list[Point], skip_last: bool = False) -> None:
+        nonlocal cur_fx, cur_fy, bezier_count
+        if not allow_beziers or len(poly_piece) <= 2 or skip_last:
+            limit = (len(poly_piece) - 1) if (skip_last and len(poly_piece) >= 2) else len(poly_piece)
+            for k in range(1, limit):
+                _push_pt(poly_piece[k])
+            return
+        _, f_ops = _fit_cad_non_arc_span(raw_piece, False, epsilon_px, upscale_factor, angle_snap, None, scale_mm)
+        if any(op[0] == "C" for op in f_ops):
+            for kind, args in f_ops:
+                if kind == "L":
+                    _push_pt(args[0])
+                elif kind == "C":
+                    c1, c2, p = args
+                    nx, ny = _fmt(p[0] * scale_mm), _fmt(p[1] * scale_mm)
+                    cmds.append(f"C{_fmt(c1[0] * scale_mm)} {_fmt(c1[1] * scale_mm)} {_fmt(c2[0] * scale_mm)} {_fmt(c2[1] * scale_mm)} {nx} {ny}")
+                    cur_fx, cur_fy = nx, ny
+                    bezier_count += 1
+        else:
+            for k in range(1, len(poly_piece)):
+                _push_pt(poly_piece[k])
+
     for idx, (p_s, p_e, cx_arc, cy_arc, r_tan, large_flag, sweep_flag) in enumerate(adj_arcs):
-        for pt in straight_pieces[idx][1:]:
-            _push_pt(pt)
+        _emit_non_arc_piece(raw_pieces[idx], straight_pieces[idx], skip_last=False)
         r_mm = _fmt(r_tan * scale_mm)
         chord_mm = math.hypot(p_e[0] - p_s[0], p_e[1] - p_s[1]) * scale_mm
         if chord_mm < 0.02 and large_flag == 1:
@@ -2671,15 +3389,13 @@ def _build_path_with_arcs(
 
     if len(tail_poly) >= 2:
         closes_to_start = closed and math.hypot(tail_poly[-1][0] - first_pt[0], tail_poly[-1][1] - first_pt[1]) <= max(1.5, 0.8 * upscale_factor)
-        tail_end = tail_poly[1:-1] if closes_to_start else tail_poly[1:]
-        for pt in tail_end:
-            _push_pt(pt)
+        _emit_non_arc_piece(raw_tail, tail_poly, skip_last=closes_to_start)
 
     if closed:
         cmds.append("Z")
         if cur_fx != start_fx or cur_fy != start_fy:
             line_count += 1
-    return "".join(cmds), arc_count, 0, line_count, None
+    return "".join(cmds), arc_count, bezier_count, line_count, None
 
 
 # ==============================================================================
@@ -2882,9 +3598,12 @@ def _fit_cubic_bezier_single(
     max_seg_dev = max((_perpendicular_distance(p, p0, p3) for p in seg[1:-1]), default=0.0)
     cp1_dev = _perpendicular_distance(cp1, p0, p3)
     cp2_dev = _perpendicular_distance(cp2, p0, p3)
-    if max(cp1_dev, cp2_dev) > max_seg_dev * 2.5 + 2.0:
-        c1 = min(alpha1, chord * 0.65)
-        c2 = min(alpha2, chord * 0.65)
+    dev_limit = max_seg_dev * 2.5 + 2.0
+    if max(cp1_dev, cp2_dev) > dev_limit:
+        s1 = dev_limit / cp1_dev if cp1_dev > dev_limit else 1.0
+        s2 = dev_limit / cp2_dev if cp2_dev > dev_limit else 1.0
+        c1 = min(alpha1 * s1, chord * 0.65)
+        c2 = min(alpha2 * s2, chord * 0.65)
         cp1 = (p0[0] + t_hat1[0] * c1, p0[1] + t_hat1[1] * c1)
         cp2 = (p3[0] + t_hat2[0] * c2, p3[1] + t_hat2[1] * c2)
 
@@ -2945,7 +3664,9 @@ def _fit_cubic_schneider_g1(
             else:
                 break
 
-    if max_err <= max_error_px or depth >= max_depth or len(seg) < 5:
+    if len(seg) < 5 and depth == 0 and max_err > max_error_px * 2:
+        return [("L", [p]) for p in seg[1:]]
+    if len(seg) < 5 or max_err <= max_error_px or depth >= max_depth:
         return [("C", [b1, b2, b3])]
 
     split_idx = max(2, min(len(seg) - 3, split_idx))
@@ -3345,7 +4066,7 @@ def _fit_closed_contour_hybrid_with_stats(
             r_str = _fmt(r, decimals)
             return f"M{x_left} {y_str}A{r_str} {r_str} 0 1 0 {x_right} {y_str}A{r_str} {r_str} 0 1 0 {x_left} {y_str}Z", 0, 2, 0
 
-    dp_tol = max(0.5, 0.2 * upscale_factor)
+    dp_tol = simplify_small_glyph_eps(pts, smooth_area, scale_mm, max(0.5, 0.2 * upscale_factor))
     straight_max_dev = max(0.55, 0.25 * upscale_factor)
     straight_chord_min = max(12.0, 1.0 / max(1e-5, scale_mm))
     curve_fit_tol = max(1.5 * upscale_factor, 0.06 / max(1e-5, scale_mm))
@@ -3770,11 +4491,13 @@ def collapse_double_wall_pocket_pair(
     return mid
 
 
-def _classify_containment_loops_tree(
+def _classify_containment_loops_tree_with_meta(
     cand_loops: list[tuple[list[Point], float, float, tuple[float, float, float, float]]],
     width: int,
     height: int,
-) -> list[tuple[list[Point], float, bool, int]]:
+    scale_mm: float = 0.0,
+    upscale_factor: float = 1.0,
+) -> list[tuple[list[Point], float, bool, int, bool]]:
     if len(cand_loops) > 1:
         cand_loops = [
             item
@@ -3803,17 +4526,44 @@ def _classify_containment_loops_tree(
                 raw_parents[i] = j
         depths[i] = d
 
+    text_row_indices = (
+        _detect_horizontal_text_row_indices(
+            [(item[3][0], item[3][1], item[3][2], item[3][3], depths[idx] == 0) for idx, item in enumerate(cand_loops)],
+            scale_mm,
+            upscale_factor,
+        )
+        if scale_mm > 0.0
+        else set()
+    )
+
     max_outer_area = next((cand_loops[i][1] for i in range(len(cand_loops)) if depths[i] == 0), 0.0)
     orig_to_ordered = [-1] * len(cand_loops)
-    ordered: list[tuple[list[Point], float, bool, int]] = []
+    ordered: list[tuple[list[Point], float, bool, int, bool]] = []
     for i, (pts, area, _bbox_area, _bbox) in enumerate(cand_loops):
         is_outer = depths[i] == 0
-        if is_outer and max_outer_area > 0.0 and area < max_outer_area * 0.015 and len(cand_loops) > 4:
+        is_protected_outer = is_outer and (i in text_row_indices)
+        if is_outer and not is_protected_outer and max_outer_area > 0.0 and area < max_outer_area * 0.015 and len(cand_loops) > 4:
             continue
         mapped_parent = orig_to_ordered[raw_parents[i]] if raw_parents[i] >= 0 else -1
+        parent_is_text_row = ordered[mapped_parent][4] if mapped_parent >= 0 else False
         orig_to_ordered[i] = len(ordered)
-        ordered.append((pts, area, is_outer, mapped_parent))
+        ordered.append((pts, area, is_outer, mapped_parent, bool(is_protected_outer or parent_is_text_row)))
     return ordered
+
+
+def _classify_containment_loops_tree(
+    cand_loops: list[tuple[list[Point], float, float, tuple[float, float, float, float]]],
+    width: int,
+    height: int,
+    scale_mm: float = 0.0,
+    upscale_factor: float = 1.0,
+) -> list[tuple[list[Point], float, bool, int]]:
+    return [
+        (pts, area, is_outer, parent)
+        for pts, area, is_outer, parent, _is_text in _classify_containment_loops_tree_with_meta(
+            cand_loops, width, height, scale_mm=scale_mm, upscale_factor=upscale_factor
+        )
+    ]
 
 
 def _classify_containment_loops(
@@ -3827,9 +4577,10 @@ def _classify_containment_loops(
     ]
 
 
-def _extract_ordered_containment_loops_tree(
+def _extract_ordered_containment_loops_tree_with_meta(
     preprocessed: PreprocessResult,
-) -> list[tuple[list[Point], float, bool, int]]:
+    scale_mm: float = 0.0,
+) -> list[tuple[list[Point], float, bool, int, bool]]:
     padded = np.pad(preprocessed.ink_field.astype(np.float32), pad_width=1, mode="constant", constant_values=0.0)
     raw_contours = find_contours(padded, level=preprocessed.iso_level)
 
@@ -3852,7 +4603,25 @@ def _extract_ordered_containment_loops_tree(
         bbox_area = (max_x - min_x) * (max_y - min_y)
         cand_loops.append((pts, area, bbox_area, (min_x, max_x, min_y, max_y)))
 
-    return _classify_containment_loops_tree(cand_loops, preprocessed.width, preprocessed.height)
+    return _classify_containment_loops_tree_with_meta(
+        cand_loops,
+        preprocessed.width,
+        preprocessed.height,
+        scale_mm=scale_mm,
+        upscale_factor=preprocessed.upscale_factor,
+    )
+
+
+def _extract_ordered_containment_loops_tree(
+    preprocessed: PreprocessResult,
+    scale_mm: float = 0.0,
+) -> list[tuple[list[Point], float, bool, int]]:
+    return [
+        (pts, area, is_outer, parent)
+        for pts, area, is_outer, parent, _is_text in _extract_ordered_containment_loops_tree_with_meta(
+            preprocessed, scale_mm=scale_mm
+        )
+    ]
 
 
 def _extract_ordered_containment_loops(
@@ -4321,6 +5090,7 @@ def snap_periodic_grid_polygons(
                 dashed=orig.dashed,
                 fill=orig.fill,
                 stroke=orig.stroke,
+                is_typography=orig.is_typography,
             )
 
     return out_polys, out_circles
@@ -4333,12 +5103,26 @@ def _vectorize_polygonal_fretwork_mode(
     angle_snap: bool,
     snap_hole_diameters: bool,
     auto_grid_snap: bool = True,
-) -> tuple[list[CncCircle], list[CncPath], list[CncCircle], list[CncPath], int, int, dict[str, Any] | None, bool]:
-    ordered_loops = _extract_ordered_containment_loops_tree(preprocessed)
-    hollow_info = detect_hollow_outlined_strokes(ordered_loops, scale_mm)
-    suppressed_set: set[int] = hollow_info["suppressed_indices"]
-    collapsed_midlines: dict[int, list[Point]] = hollow_info["collapsed_midlines"]
-    max_outer_mm2 = max((item[1] for item in ordered_loops if item[2]), default=0.0) * scale_mm * scale_mm
+    is_line_art: bool = False,
+    estimated_stroke_width_mm: float = 0.0,
+    hollow_stroke_detection: bool = True,
+) -> tuple[list[CncCircle], list[CncPath], list[CncCircle], list[CncPath], list[CncPath], int, int, int, int, dict[str, Any] | None, bool]:
+    ordered_loops_meta = _extract_ordered_containment_loops_tree_with_meta(preprocessed, scale_mm=scale_mm)
+    ordered_loops_4 = [(pts, area, is_outer, parent_idx) for pts, area, is_outer, parent_idx, _ in ordered_loops_meta]
+    hollow_info = (
+        detect_hollow_outlined_strokes(ordered_loops_4, scale_mm)
+        if hollow_stroke_detection
+        else {
+            "is_hollow_outlined": False,
+            "hollow_outer_indices": [],
+            "suppressed_indices": set(),
+            "collapsed_midlines": {},
+            "mean_wall_offset_mm": 0.0,
+        }
+    )
+    suppressed_set: set[int] = set(hollow_info["suppressed_indices"])
+    collapsed_midlines: dict[int, list[Point]] = dict(hollow_info["collapsed_midlines"])
+    max_outer_mm2 = max((item[1] for item in ordered_loops_meta if item[2]), default=0.0) * scale_mm * scale_mm
     has_larger_outer = max_outer_mm2 >= 25.0
 
     eps_px = max(polygonal_tol_mm / max(1e-5, scale_mm), 1.15 * preprocessed.upscale_factor)
@@ -4348,42 +5132,73 @@ def _vectorize_polygonal_fretwork_mode(
     )
     min_neighbor_len_px = max(6.0 * preprocessed.upscale_factor, 1.5 / max(1e-5, scale_mm))
 
-    children_of: list[list[int]] = [[] for _ in range(len(ordered_loops))]
-    for i, (_pts, _area, _is_outer, parent_idx) in enumerate(ordered_loops):
+    children_of: list[list[int]] = [[] for _ in range(len(ordered_loops_meta))]
+    for i, (_pts, _area, _is_outer, parent_idx, _is_text) in enumerate(ordered_loops_meta):
         if parent_idx >= 0:
             children_of[parent_idx].append(i)
-    skip_loop = [False] * len(ordered_loops)
+    hollow_descendant_set: set[int] = set()
+    if hollow_info["is_hollow_outlined"]:
+        q = list(hollow_info["hollow_outer_indices"])
+        while q:
+            cur = q.pop()
+            if cur in hollow_descendant_set:
+                continue
+            hollow_descendant_set.add(cur)
+            q.extend(children_of[cur])
+    skip_loop = [False] * len(ordered_loops_meta)
 
     outer_circles: list[CncCircle] = []
     outer_paths: list[CncPath] = []
     pocket_circles: list[CncCircle] = []
     pocket_paths: list[CncPath] = []
-    pending_polys: list[tuple[list[Point], bool, LayerName]] = []
-    arc_count = line_count = 0
+    raw_centerlines: list[CncPath] = []
+    pending_polys: list[tuple[list[Point], bool, LayerName, bool]] = []
+    arc_count = bezier_count = line_count = 0
 
-    for i, (pts, area, is_outer, _parent_idx) in enumerate(ordered_loops):
+    for i, (pts, area, is_outer, parent_idx, is_text_row) in enumerate(ordered_loops_meta):
         if skip_loop[i] or i in suppressed_set:
             continue
+        has_collapsed = i in collapsed_midlines
         working_pts = collapsed_midlines.get(i, pts)
-        working_area = _polygon_area(working_pts) if i in collapsed_midlines else area
+        working_area = _polygon_area(working_pts) if has_collapsed else area
 
-        if not is_outer and len(children_of[i]) == 1 and i not in collapsed_midlines:
+        if not is_line_art and not is_outer and len(children_of[i]) == 1 and not has_collapsed:
             c_idx = children_of[i][0]
             if len(children_of[c_idx]) == 0:
                 mid_pts = collapse_double_wall_pocket_pair(
                     pts,
-                    ordered_loops[c_idx][0],
+                    ordered_loops_meta[c_idx][0],
                     area,
-                    ordered_loops[c_idx][1],
+                    ordered_loops_meta[c_idx][1],
                     scale_mm,
                 )
                 if mid_pts is not None:
                     working_pts = mid_pts
+                    working_area = _polygon_area(mid_pts)
                     skip_loop[c_idx] = True
 
-        if is_micro_feature_loop(working_pts, working_area, scale_mm, is_outer, has_larger_outer):
+        parent_stroke_mm: float | None = None
+        if not is_outer and parent_idx >= 0:
+            parent_item = ordered_loops_meta[parent_idx]
+            child_sum_area = sum(ordered_loops_meta[c][1] for c in children_of[parent_idx])
+            child_sum_perim = sum(_perimeter(ordered_loops_meta[c][0], closed=True) for c in children_of[parent_idx])
+            solid_ink_area = max(1.0, parent_item[1] - child_sum_area)
+            total_perim = max(1e-5, _perimeter(parent_item[0], closed=True) + child_sum_perim)
+            parent_stroke_mm = ((2.0 * solid_ink_area) / total_perim) * scale_mm
+
+        if is_micro_feature_loop(
+            working_pts,
+            working_area,
+            scale_mm,
+            is_outer,
+            has_larger_outer,
+            is_protected_text=is_text_row,
+            parent_stroke_mm=parent_stroke_mm,
+            is_hollow_text=bool(hollow_info["is_hollow_outlined"]),
+        ):
             continue
 
+        is_typography = is_text_row or (bool(hollow_info["is_hollow_outlined"]) and i in hollow_descendant_set)
         layer: LayerName = "outer_perimeter" if is_outer else "inner_pockets"
         winding: Literal["ccw", "cw"] = "ccw" if is_outer else "cw"
         loop_eps_px = simplify_small_glyph_eps(working_pts, working_area, scale_mm, eps_px)
@@ -4402,14 +5217,15 @@ def _vectorize_polygonal_fretwork_mode(
                 r_mm = fit[2] * scale_mm
                 if snap_hole_diameters and not is_outer:
                     r_mm = snap_metric_hole_diameter(r_mm, 0.15)
-                circle = CncCircle(cx=fit[0] * scale_mm, cy=fit[1] * scale_mm, r=r_mm, layer=layer)
+                circle = CncCircle(cx=fit[0] * scale_mm, cy=fit[1] * scale_mm, r=r_mm, layer=layer, is_typography=is_typography)
                 if is_outer:
                     outer_circles.append(circle)
                 else:
                     pocket_circles.append(circle)
                 continue
 
-        d_str, arcs, _beziers, l_cnt, poly_pts = _build_path_with_arcs(
+        loop_allow_beziers = (not bool(hollow_info["is_hollow_outlined"])) and (not is_text_row)
+        d_str, arcs, b_cnt, l_cnt, poly_pts = _build_path_with_arcs(
             working_pts,
             closed=True,
             scale_mm=scale_mm,
@@ -4417,15 +5233,16 @@ def _vectorize_polygonal_fretwork_mode(
             upscale_factor=preprocessed.upscale_factor,
             angle_snap=angle_snap,
             desired_winding=winding,
-            allow_beziers=False,
+            allow_beziers=loop_allow_beziers,
         )
         if poly_pts is not None and len(poly_pts) >= 3:
-            pending_polys.append((poly_pts, is_outer, layer))
+            pending_polys.append((poly_pts, is_outer, layer, is_typography))
         else:
             arc_count += arcs
+            bezier_count += b_cnt
             line_count += l_cnt
             if d_str:
-                p_obj = CncPath(d=d_str, layer=layer)
+                p_obj = CncPath(d=d_str, layer=layer, is_typography=is_typography)
                 if is_outer:
                     outer_paths.append(p_obj)
                 else:
@@ -4437,7 +5254,7 @@ def _vectorize_polygonal_fretwork_mode(
             [
                 snap_sharp_apex_intersections(
                     _weld_corner_vertices(
-                        pts,
+                        _collapse_ortho_corner_antialiasing(pts, closed=True, scale_mm=scale_mm, upscale_factor=preprocessed.upscale_factor) if angle_snap else pts,
                         closed=True,
                         max_micro_len_px=max_micro_len_px,
                         min_neighbor_len_px=min_neighbor_len_px,
@@ -4447,7 +5264,7 @@ def _vectorize_polygonal_fretwork_mode(
                     upscale_factor=preprocessed.upscale_factor,
                 )
                 for pts in _align_global_collinear_polygons(
-                    [(pts, True) for pts, _is_outer, _layer in pending_polys],
+                    [(pts, True) for pts, _is_outer, _layer, _typ in pending_polys],
                     scale_mm=scale_mm,
                     angle_snap=angle_snap,
                     min_edge_len_px=max(4.0, 2.0 * preprocessed.upscale_factor),
@@ -4457,8 +5274,8 @@ def _vectorize_polygonal_fretwork_mode(
             else []
         )
 
-        outer_indices = [i for i, (_pts, is_outer, _layer) in enumerate(pending_polys) if is_outer]
-        pocket_indices = [i for i, (_pts, is_outer, _layer) in enumerate(pending_polys) if not is_outer]
+        outer_indices = [i for i, (_pts, is_outer, _layer, _typ) in enumerate(pending_polys) if is_outer]
+        pocket_indices = [i for i, (_pts, is_outer, _layer, _typ) in enumerate(pending_polys) if not is_outer]
         pocket_polys = [aligned[idx] for idx in pocket_indices]
 
         if auto_grid_snap:
@@ -4478,24 +5295,32 @@ def _vectorize_polygonal_fretwork_mode(
                 pocket_polys, pocket_circles = snap_periodic_grid_polygons(grid, pocket_polys, pocket_circles)
 
         for oi in outer_indices:
+            meta = pending_polys[oi]
             d_str, l_cnt = _polygon_to_path_d(aligned[oi], scale_mm, closed=True, decimals=3)
             line_count += l_cnt
             if d_str:
-                outer_paths.append(CncPath(d=d_str, layer=pending_polys[oi][2]))
+                outer_paths.append(CncPath(d=d_str, layer=meta[2], is_typography=meta[3]))
         for pi, poly_pts in enumerate(pocket_polys):
             meta = pending_polys[pocket_indices[pi]]
             d_str, l_cnt = _polygon_to_path_d(poly_pts, scale_mm, closed=True, decimals=3)
             line_count += l_cnt
             if d_str:
-                pocket_paths.append(CncPath(d=d_str, layer=meta[2]))
+                pocket_paths.append(CncPath(d=d_str, layer=meta[2], is_typography=meta[3]))
+
+    centerline_paths, deduped_segments = _deduplicate_centerline_paths(
+        [*outer_paths, *pocket_paths], raw_centerlines, tol_mm=0.02
+    )
 
     return (
         outer_circles,
         outer_paths,
         pocket_circles,
         pocket_paths,
+        centerline_paths,
         arc_count,
+        bezier_count,
         line_count,
+        deduped_segments,
         auto_grid_detected,
         bool(hollow_info["is_hollow_outlined"]),
     )
@@ -4814,6 +5639,8 @@ def validate_cam_manufacturability(
     sub_kerf = micro_island = thin_bridge = 0
 
     for c in pocket_circles:
+        if c.is_typography:
+            continue
         diam = c.r * 2.0
         if diam < min_hole_mm:
             sub_kerf += 1
@@ -4842,9 +5669,10 @@ def validate_cam_manufacturability(
             pts.append((s[2], s[3]))
         return pts
 
-    if _HAS_SHAPELY and len(pocket_paths) >= 2:
+    non_typo_pockets = [p for p in pocket_paths if not p.is_typography]
+    if _HAS_SHAPELY and len(non_typo_pockets) >= 2:
         polys: list[Polygon] = []
-        for p in pocket_paths:
+        for p in non_typo_pockets:
             pts = _path_pts(p.d)
             if len(pts) >= 3:
                 poly = Polygon(pts)
@@ -4881,7 +5709,7 @@ def validate_cam_manufacturability(
     else:
         # Pure-Python bounding-centroid & segment proximity fallback
         seg_groups: list[list[tuple[float, float, float, float]]] = [
-            _extract_line_segments_from_d(p.d) for p in pocket_paths
+            _extract_line_segments_from_d(p.d) for p in non_typo_pockets
         ]
         for i in range(len(seg_groups)):
             for j in range(i + 1, len(seg_groups)):
@@ -4915,9 +5743,13 @@ def validate_cam_manufacturability(
                     )
 
     for c in outer_circles:
+        if c.is_typography:
+            continue
         if c.r * 2.0 < kerf_mm * 2.0:
             micro_island += 1
     for p in outer_paths:
+        if p.is_typography:
+            continue
         pts = _path_pts(p.d)
         if len(pts) >= 3 and _polygon_area(pts) < kerf_mm * kerf_mm * 4.0:
             micro_island += 1
@@ -4933,76 +5765,11 @@ def validate_cam_manufacturability(
     )
 
 
-def export_dxf(svg_xml: str) -> bytes:
-    """Export CAM SVG layers (`outer_perimeter`, `inner_pockets`, `centerlines_score`) to ASCII R2010 DXF in mm."""
-    root = ET.fromstring(svg_xml)
-    vb = (root.attrib.get("viewBox") or "0 0 100 100").split()
-    vb_h = float(vb[3]) if len(vb) >= 4 else 100.0
+def export_dxf(svg_or_doc: str | VectorDocument, version: Literal["R14", "R12", "R2010"] = "R14") -> bytes:
+    """Export canonical VectorDocument or CAM SVG layers to ASCII R12/R14/R2010 DXF in mm ($INSUNITS=4)."""
+    doc = svg_or_doc if isinstance(svg_or_doc, VectorDocument) else import_svg_to_vector_document(svg_or_doc)
+    return export_vector_document_to_dxf(doc, version=version)
 
-    layer_map = {
-        "outer_perimeter": ("OUTER_CUT", 1),
-        "outer_profile": ("OUTER_CUT", 1),
-        "inner_pockets": ("INNER_POCKET", 5),
-        "holes": ("INNER_POCKET", 5),
-        "centerlines_score": ("ETCH_SCORE", 3),
-        "centerlines": ("ETCH_SCORE", 3),
-        "features": ("ETCH_SCORE", 3),
-    }
-
-    if _HAS_EZDXF:
-        doc = ezdxf.new("R2010")
-        doc.units = ezdxf.units.MM
-        doc.header["$INSUNITS"] = 4
-        msp = doc.modelspace()
-        for layer_name, color in {("OUTER_CUT", 1), ("INNER_POCKET", 5), ("ETCH_SCORE", 3)}:
-            if layer_name not in doc.layers:
-                doc.layers.add(layer_name, color=color)
-
-        for grp in root.findall(f"{{{SVG_NS}}}g"):
-            gid = grp.attrib.get("id", "")
-            dxf_layer, _ = layer_map.get(gid, ("OUTER_CUT", 7))
-            for circ in grp.findall(f"{{{SVG_NS}}}circle"):
-                cx = float(circ.attrib["cx"])
-                cy = vb_h - float(circ.attrib["cy"])
-                r = float(circ.attrib["r"])
-                msp.add_circle((cx, cy), radius=r, dxfattribs={"layer": dxf_layer})
-            for p_el in grp.findall(f"{{{SVG_NS}}}path"):
-                d_str = p_el.attrib.get("d", "")
-                segs = _extract_line_segments_from_d(d_str)
-                if not segs:
-                    continue
-                if "Z" in d_str or "z" in d_str:
-                    pts = [(segs[0][0], vb_h - segs[0][1])] + [(s[2], vb_h - s[3]) for s in segs[:-1]]
-                    if len(pts) >= 2:
-                        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": dxf_layer})
-                else:
-                    for x1, y1, x2, y2 in segs:
-                        msp.add_line((x1, vb_h - y1), (x2, vb_h - y2), dxfattribs={"layer": dxf_layer})
-
-        stream = io.StringIO()
-        doc.write(stream)
-        return stream.getvalue().encode("ascii", errors="replace")
-
-    # Pure-Python ASCII R2010 DXF fallback
-    lines = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1024", "9", "$INSUNITS", "70", "4", "0", "ENDSEC"]
-    lines += ["0", "SECTION", "2", "ENTITIES"]
-    for grp in root.findall(f"{{{SVG_NS}}}g"):
-        gid = grp.attrib.get("id", "")
-        dxf_layer, _ = layer_map.get(gid, ("OUTER_CUT", 7))
-        for circ in grp.findall(f"{{{SVG_NS}}}circle"):
-            cx = float(circ.attrib["cx"])
-            cy = vb_h - float(circ.attrib["cy"])
-            r = float(circ.attrib["r"])
-            lines += ["0", "CIRCLE", "8", dxf_layer, "10", f"{cx:.4f}", "20", f"{cy:.4f}", "40", f"{r:.4f}"]
-        for p_el in grp.findall(f"{{{SVG_NS}}}path"):
-            for x1, y1, x2, y2 in _extract_line_segments_from_d(p_el.attrib.get("d", "")):
-                lines += [
-                    "0", "LINE", "8", dxf_layer,
-                    "10", f"{x1:.4f}", "20", f"{vb_h - y1:.4f}",
-                    "11", f"{x2:.4f}", "21", f"{vb_h - y2:.4f}",
-                ]
-    lines += ["0", "ENDSEC", "0", "EOF", ""]
-    return "\n".join(lines).encode("ascii")
 
 
 def _measure_svg_path_stats(d: str) -> tuple[float, float, float, float, float, float, int, bool] | None:
@@ -5313,7 +6080,7 @@ def _apply_tile_repeat(
                     if ck in seen_circles:
                         continue
                     seen_circles.add(ck)
-                    nc = CncCircle(cx=cx, cy=cy, r=r, layer=item.layer, dashed=item.dashed, fill=item.fill, stroke=item.stroke)
+                    nc = CncCircle(cx=cx, cy=cy, r=r, layer=item.layer, dashed=item.dashed, fill=item.fill, stroke=item.stroke, is_typography=item.is_typography)
                     if bucket == "outer":
                         out_outer_circles.append(nc)
                     else:
@@ -5326,7 +6093,7 @@ def _apply_tile_repeat(
                     if pk in seen_paths:
                         continue
                     seen_paths.add(pk)
-                    np_obj = CncPath(d=md, layer=item.layer, fill=item.fill, fill_rule=item.fill_rule, stroke=item.stroke, dashed=item.dashed)
+                    np_obj = CncPath(d=md, layer=item.layer, fill=item.fill, fill_rule=item.fill_rule, stroke=item.stroke, dashed=item.dashed, is_typography=item.is_typography)
                     if bucket == "outer":
                         out_outer_paths.append(np_obj)
                     elif bucket == "pocket":
@@ -5350,6 +6117,7 @@ def vectorize_cnc(
     polygonal_tolerance_mm: float = 0.05,
     tile_repeat: TileRepeatConfig | None = None,
     auto_grid_snap: bool = True,
+    hollow_stroke_detection: bool = True,
     _preprocessed: PreprocessResult | None = None,
     _edt: Any | None = None,
     _generate_dual: bool = True,
@@ -5396,48 +6164,150 @@ def vectorize_cnc(
             preprocessed, scale_mm, angle_snap, snap_hole_diameters
         )
     elif resolved_mode == "polygonal_fretwork":
-        outer_circles, outer_paths, pocket_circles, pocket_paths, arc_count, line_count, auto_grid_detected, hollow_text_detected = _vectorize_polygonal_fretwork_mode(
-            preprocessed, scale_mm, polygonal_tolerance_mm, angle_snap, snap_hole_diameters, auto_grid_snap=auto_grid_snap
+        (
+            outer_circles,
+            outer_paths,
+            pocket_circles,
+            pocket_paths,
+            centerline_paths,
+            arc_count,
+            bezier_count,
+            line_count,
+            deduped_segments,
+            auto_grid_detected,
+            hollow_text_detected,
+        ) = _vectorize_polygonal_fretwork_mode(
+            preprocessed,
+            scale_mm,
+            polygonal_tolerance_mm,
+            angle_snap,
+            snap_hole_diameters,
+            auto_grid_snap=auto_grid_snap,
+            is_line_art=bool(line_art_info["is_line_art"]),
+            estimated_stroke_width_mm=float(line_art_info["estimated_stroke_width_mm"]),
+            hollow_stroke_detection=hollow_stroke_detection,
         )
     else:
-        pre_loops = _extract_ordered_containment_loops_tree(preprocessed)
-        hollow_info = detect_hollow_outlined_strokes(pre_loops, scale_mm)
+        pre_loops_meta = (
+            _extract_ordered_containment_loops_tree_with_meta(preprocessed, scale_mm=scale_mm)
+            if hollow_stroke_detection
+            else []
+        )
+        pre_loops_4 = [(pts, area, is_outer, p_idx) for pts, area, is_outer, p_idx, _ in pre_loops_meta]
+        hollow_info = (
+            detect_hollow_outlined_strokes(pre_loops_4, scale_mm)
+            if hollow_stroke_detection
+            else {
+                "is_hollow_outlined": False,
+                "hollow_outer_indices": [],
+                "suppressed_indices": set(),
+                "collapsed_midlines": {},
+                "mean_wall_offset_mm": 0.0,
+            }
+        )
         hollow_text_detected = bool(hollow_info["is_hollow_outlined"])
 
         eps_closed = max(1.4, 0.9 * preprocessed.upscale_factor)
         eps_open = max(1.2, 0.8 * preprocessed.upscale_factor)
-        pending_cad: list[tuple[str, list[Point], bool, LayerName, bool]] = []
+        pending_cad: list[tuple[str, list[Point], bool, LayerName, bool, bool]] = []
         closed_loops: list[tuple[list[Point], float]] = []
         open_chains: list[list[Point]] = []
         collapsed_dashes: list[list[Point]] = []
 
         if hollow_text_detected:
-            suppressed_set: set[int] = hollow_info["suppressed_indices"]
-            collapsed_midlines: dict[int, list[Point]] = hollow_info["collapsed_midlines"]
-            max_outer_mm2 = max((item[1] for item in pre_loops if item[2]), default=0.0) * scale_mm * scale_mm
-            has_larger_outer = max_outer_mm2 >= 25.0
+            def _rasterize_poly(poly: list[Point], mask_arr: np.ndarray, val: int) -> None:
+                if len(poly) < 3:
+                    return
+                if hasattr(cv2, "fillPoly"):
+                    pts_i = np.asarray([[round(p[0]), round(p[1])] for p in poly], dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.fillPoly(mask_arr, [pts_i], int(val))
+                    return
+                h_m, w_m = mask_arr.shape
+                min_y = max(0, int(math.floor(min(p[1] for p in poly))))
+                max_y = min(h_m - 1, int(math.ceil(max(p[1] for p in poly))))
+                for y in range(min_y, max_y + 1):
+                    sy = y + 0.5
+                    xs: list[float] = []
+                    for k in range(len(poly)):
+                        a, b = poly[k], poly[(k + 1) % len(poly)]
+                        if (a[1] <= sy < b[1]) or (b[1] <= sy < a[1]):
+                            xs.append(a[0] + ((sy - a[1]) * (b[0] - a[0])) / (b[1] - a[1]))
+                    xs.sort()
+                    for m in range(0, len(xs) - 1, 2):
+                        x0 = max(0, int(math.ceil(xs[m] - 0.5)))
+                        x1 = min(w_m - 1, int(math.floor(xs[m + 1] - 0.5)))
+                        mask_arr[y, x0 : x1 + 1] = val
 
-            for idx, (pts, area, is_outer, _parent_idx) in enumerate(pre_loops):
-                if idx in suppressed_set:
+            children_of_h: list[list[int]] = [[] for _ in range(len(pre_loops_4))]
+            for li, (_p, _a, _io, p_idx) in enumerate(pre_loops_4):
+                if p_idx >= 0:
+                    children_of_h[p_idx].append(li)
+            filled_glyph_mask = np.zeros((preprocessed.height, preprocessed.width), dtype=np.uint8)
+            hollow_root_set = set(hollow_info["hollow_outer_indices"])
+            for li, (pts, _area, is_outer, _p_idx) in enumerate(pre_loops_4):
+                if not is_outer:
                     continue
-                working_pts = collapsed_midlines.get(idx, pts)
-                working_area = _polygon_area(working_pts) if idx in collapsed_midlines else area
-                if is_micro_feature_loop(working_pts, working_area, scale_mm, is_outer, has_larger_outer):
+                if li in hollow_root_set:
+                    c_list = children_of_h[li]
+                    outer_poly = hollow_info["collapsed_midlines"].get(li, pts)
+                    all_leaf_wf = len(c_list) >= 2 and all(len(children_of_h[c]) == 0 for c in c_list)
+                    _rasterize_poly(outer_poly, filled_glyph_mask, 1)
+                    if all_leaf_wf:
+                        for c in c_list:
+                            _rasterize_poly(pre_loops_4[c][0], filled_glyph_mask, 0)
+                    else:
+                        def _sub_nested(node_i: int, depth: int) -> None:
+                            for ch_i in children_of_h[node_i]:
+                                if depth >= 2 and len(children_of_h[ch_i]) == 0:
+                                    _rasterize_poly(pre_loops_4[ch_i][0], filled_glyph_mask, 0)
+                                else:
+                                    _sub_nested(ch_i, depth + 1)
+                        _sub_nested(li, 1)
+                else:
+                    _rasterize_poly(pts, filled_glyph_mask, 1)
+                    for c in children_of_h[li]:
+                        _rasterize_poly(pre_loops_4[c][0], filled_glyph_mask, 0)
+
+            glyph_edt = distance_transform_edt(filled_glyph_mask > 0)
+            skel = _extract_edt_ridge_skeleton(filled_glyph_mask, glyph_edt)
+            raw_chains = _extract_skeleton_chains(skel)
+            min_spur_px = min(12.0 * preprocessed.upscale_factor, 1.5 / max(1e-5, scale_mm))
+            chains = _prune_skeleton_spurs(raw_chains, min_spur_px)
+
+            min_len_px = max(6.0, 3.5 * preprocessed.upscale_factor)
+            for pts, is_closed in chains:
+                if _perimeter(pts, closed=is_closed) < min_len_px:
                     continue
+                if is_closed:
+                    closed_loops.append((pts, _polygon_area(pts)))
+                else:
+                    open_chains.append(pts)
+            open_chains = merge_parallel_stroke_paths(
+                open_chains,
+                line_art_info["estimated_stroke_width_px"],
+                closed=False,
+            )
+            closed_loops.sort(key=lambda item: item[1], reverse=True)
+            loop_depths = [
+                sum(1 for j in range(i) if _point_in_polygon(closed_loops[i][0][0], closed_loops[j][0]))
+                for i in range(len(closed_loops))
+            ]
+            for idx, (pts, area) in enumerate(closed_loops):
+                is_outer = loop_depths[idx] == 0
                 target_layer: LayerName = "outer_perimeter" if is_outer else "inner_pockets"
                 winding: Literal["ccw", "cw"] = "ccw" if is_outer else "cw"
-                loop_eps = simplify_small_glyph_eps(working_pts, working_area, scale_mm, eps_closed)
+                loop_eps = simplify_small_glyph_eps(pts, area, scale_mm, eps_closed)
 
-                smooth_poly = _approx_poly_dp(working_pts, closed=True, epsilon=max(0.75, 0.45 * preprocessed.upscale_factor))
+                smooth_poly = _approx_poly_dp(pts, closed=True, epsilon=max(0.75, 0.45 * preprocessed.upscale_factor))
                 s_area, s_perim = _polygon_area(smooth_poly), _perimeter(smooth_poly, closed=True)
                 circ = (4.0 * math.pi * s_area) / (s_perim * s_perim) if s_perim > 0 else 0.0
                 if circ > 0.90:
-                    fit = fit_circle_taubin(working_pts)
+                    fit = fit_circle_taubin(pts)
                     if fit is not None and fit[3] <= max(2.2, fit[2] * 0.05):
                         r_mm = fit[2] * scale_mm
                         if snap_hole_diameters and not is_outer:
                             r_mm = snap_metric_hole_diameter(r_mm, 0.15)
-                        circle = CncCircle(cx=fit[0] * scale_mm, cy=fit[1] * scale_mm, r=r_mm, layer=target_layer)
+                        circle = CncCircle(cx=fit[0] * scale_mm, cy=fit[1] * scale_mm, r=r_mm, layer=target_layer, is_typography=True)
                         if is_outer:
                             outer_circles.append(circle)
                         else:
@@ -5445,7 +6315,7 @@ def vectorize_cnc(
                         continue
 
                 d_str, arcs, b_cnt, l_cnt, poly_pts = _build_path_with_arcs(
-                    working_pts,
+                    pts,
                     closed=True,
                     scale_mm=scale_mm,
                     epsilon_px=loop_eps,
@@ -5455,13 +6325,13 @@ def vectorize_cnc(
                     allow_beziers=False,
                 )
                 if poly_pts is not None and len(poly_pts) >= 3:
-                    pending_cad.append(("closed", poly_pts, is_outer, target_layer, False))
+                    pending_cad.append(("closed", poly_pts, is_outer, target_layer, False, True))
                 else:
                     arc_count += arcs
                     bezier_count += b_cnt
                     line_count += l_cnt
                     if d_str:
-                        path_obj = CncPath(d=d_str, layer=target_layer)
+                        path_obj = CncPath(d=d_str, layer=target_layer, is_typography=True)
                         if is_outer:
                             outer_paths.append(path_obj)
                         else:
@@ -5482,6 +6352,8 @@ def vectorize_cnc(
                     open_chains.append(pts)
 
             closed_loops, collapsed_dashes = collapse_thin_dash_loops(closed_loops, scale_mm)
+            if hollow_stroke_detection:
+                closed_loops = collapse_hollow_skeleton_loops(closed_loops, scale_mm)
             open_chains = merge_parallel_stroke_paths(
                 open_chains,
                 line_art_info["estimated_stroke_width_px"],
@@ -5535,7 +6407,7 @@ def vectorize_cnc(
                     allow_beziers=False,
                 )
                 if poly_pts is not None and len(poly_pts) >= 3:
-                    pending_cad.append(("closed", poly_pts, is_outer, target_layer, False))
+                    pending_cad.append(("closed", poly_pts, is_outer, target_layer, False, False))
                 else:
                     arc_count += arcs
                     bezier_count += b_cnt
@@ -5560,13 +6432,13 @@ def vectorize_cnc(
                 allow_beziers=False,
             )
             if poly_pts is not None and len(poly_pts) >= 2:
-                pending_cad.append(("open", poly_pts, False, "centerlines_score", is_dashed))
+                pending_cad.append(("open", poly_pts, False, "centerlines_score", is_dashed, hollow_text_detected))
             else:
                 arc_count += arcs
                 bezier_count += b_cnt
                 line_count += l_cnt
                 if d_str:
-                    raw_centerlines.append(CncPath(d=d_str, layer="centerlines_score", dashed=is_dashed))
+                    raw_centerlines.append(CncPath(d=d_str, layer="centerlines_score", dashed=is_dashed, is_typography=hollow_text_detected))
 
         if pending_cad:
             max_micro_len_px = max(
@@ -5575,14 +6447,24 @@ def vectorize_cnc(
             )
             min_neighbor_len_px = max(6.0 * preprocessed.upscale_factor, 1.5 / max(1e-5, scale_mm))
             aligned = _align_global_collinear_polygons(
-                [(pts, kind == "closed") for kind, pts, _io, _lyr, _d in pending_cad],
+                [(pts, kind == "closed") for kind, pts, _io, _lyr, _d, _t in pending_cad],
                 scale_mm=scale_mm,
                 angle_snap=angle_snap,
                 min_edge_len_px=max(4.0, 2.0 * preprocessed.upscale_factor),
             )
-            for (kind, _pts, is_outer, lyr, is_dashed), aligned_pts in zip(pending_cad, aligned):
+            for (kind, _pts, is_outer, lyr, is_dashed, is_typ), aligned_pts in zip(pending_cad, aligned):
+                de_beveled = (
+                    _collapse_ortho_corner_antialiasing(
+                        aligned_pts,
+                        closed=(kind == "closed"),
+                        scale_mm=scale_mm,
+                        upscale_factor=preprocessed.upscale_factor,
+                    )
+                    if angle_snap
+                    else aligned_pts
+                )
                 welded_pts = _weld_corner_vertices(
-                    aligned_pts,
+                    de_beveled,
                     closed=(kind == "closed"),
                     max_micro_len_px=max_micro_len_px,
                     min_neighbor_len_px=min_neighbor_len_px,
@@ -5597,13 +6479,13 @@ def vectorize_cnc(
                 line_count += l_cnt
                 if d_str:
                     if kind == "closed":
-                        p_obj = CncPath(d=d_str, layer=lyr)
+                        p_obj = CncPath(d=d_str, layer=lyr, is_typography=is_typ)
                         if is_outer:
                             outer_paths.append(p_obj)
                         else:
                             pocket_paths.append(p_obj)
                     else:
-                        raw_centerlines.append(CncPath(d=d_str, layer=lyr, dashed=is_dashed))
+                        raw_centerlines.append(CncPath(d=d_str, layer=lyr, dashed=is_dashed, is_typography=is_typ))
 
         for dash_pts in collapsed_dashes:
             d_str, l_cnt = _polygon_to_path_d(dash_pts, scale_mm, closed=False, decimals=3)
@@ -5616,109 +6498,169 @@ def vectorize_cnc(
         )
 
     decimals = 2 if resolved_mode == "contour_logo" else 3
-    tile_repeat_applied = False
-    if tile_repeat is not None and tile_repeat.enabled and resolved_mode != "contour_logo":
-        outer_circles, outer_paths, pocket_circles, pocket_paths, centerline_paths, tile_repeat_applied = _apply_tile_repeat(
-            tile_repeat,
-            float(_fmt(target_width_mm, decimals)),
-            float(_fmt(height_mm, decimals)),
-            decimals,
-            outer_circles,
-            outer_paths,
-            pocket_circles,
-            pocket_paths,
-            centerline_paths,
-        )
-        if tile_repeat_applied:
-            all_p = [*outer_paths, *pocket_paths, *centerline_paths]
-            line_count = sum(len(re.findall(r"[LHVZ]", p.d)) for p in all_p)
-            arc_count = sum(p.d.count("A") for p in all_p)
-            bezier_count = sum(p.d.count("C") for p in all_p)
-
-    validation = validate_cam_manufacturability(
-        outer_circles, outer_paths, pocket_circles, pocket_paths,
-        kerf_mm=kerf_mm, min_bridge_mm=min_bridge_mm, min_hole_mm=min_hole_mm,
-    )
-
     w_str = _fmt(target_width_mm, decimals)
     h_str = _fmt(height_mm, decimals)
-    root = ET.Element(
-        f"{{{SVG_NS}}}svg",
-        {"viewBox": f"0 0 {w_str} {h_str}", "width": f"{w_str}mm", "height": f"{h_str}mm"},
-    )
-    is_contour_filled = (
-        (len(outer_paths) + len(outer_circles) > 0)
-        and all(p.fill is not None and p.fill != "none" for p in outer_paths)
-        and all(c.fill is not None and c.fill != "none" for c in outer_circles)
-    )
+    doc_width_mm = float(w_str)
+    doc_height_mm = float(h_str)
+    solid_contour = bool(line_art_info["is_line_art"]) and resolved_mode not in ("cad_centerline", "contour_logo")
 
-    def append_layer(layer_id: LayerName, circles: list[CncCircle], paths: list[CncPath], filled: bool = False) -> int:
-        if filled:
-            first_fill = (paths[0].fill if paths else (circles[0].fill if circles else "#000000")) or "#000000"
-            single_fill = (
-                (len(paths) + len(circles) > 0)
-                and all(p.fill == first_fill for p in paths)
-                and all(c.fill == first_fill for c in circles)
+    base_primitives: list[PrimitiveGeometryEntity] = []
+    ent_seq = 1
+
+    def _next_id(prefix: str) -> str:
+        nonlocal ent_seq
+        eid = f"{prefix}-{ent_seq}"
+        ent_seq += 1
+        return eid
+
+    for c in outer_circles:
+        base_primitives.append(
+            enrich_primitive_metadata(
+                create_circle_entity(
+                    _next_id("oc"), c.cx, c.cy, c.r, "outer_perimeter",
+                    fill=c.fill, stroke=c.stroke, dashed=c.dashed, is_typography=c.is_typography,
+                ),
+                scale_mm,
             )
-            attrs = (
-                {"id": layer_id, "fill-rule": "evenodd", "fill": first_fill, "stroke": "none"}
-                if single_fill
-                else {"id": layer_id, "fill-rule": "evenodd", "stroke": "none"}
+        )
+    for p in outer_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("op"), p.d, "outer_perimeter",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
+    for c in pocket_circles:
+        base_primitives.append(
+            enrich_primitive_metadata(
+                create_circle_entity(
+                    _next_id("hc"), c.cx, c.cy, c.r, "inner_pockets",
+                    fill=c.fill, stroke=c.stroke, dashed=c.dashed, is_typography=c.is_typography,
+                ),
+                scale_mm,
             )
-        else:
-            attrs = {
-                "id": layer_id,
-                "fill": "none",
-                "stroke": _LAYER_COLORS.get(layer_id, "#000000"),
-                "stroke-width": "0.1",
-                "stroke-linecap": "round",
-                "stroke-linejoin": "round",
-            }
-        group = ET.SubElement(root, f"{{{SVG_NS}}}g", attrs)
-        for c in circles:
-            if c.fill is not None and c.fill != "none":
-                c_attrs = {
-                    "cx": _fmt(c.cx, decimals),
-                    "cy": _fmt(c.cy, decimals),
-                    "r": _fmt(c.r, decimals),
-                    "fill": c.fill,
-                    "stroke": c.stroke or "none",
-                }
-            else:
-                c_attrs = {"cx": _fmt(c.cx, decimals), "cy": _fmt(c.cy, decimals), "r": _fmt(c.r, decimals)}
-                if c.dashed:
-                    c_attrs["stroke-dasharray"] = "2.5 1.5"
-            ET.SubElement(group, f"{{{SVG_NS}}}circle", c_attrs)
-        for p in paths:
-            if p.fill is not None and p.fill != "none":
-                p_attrs: dict[str, str] = {}
-                if p.fill_rule:
-                    p_attrs["fill-rule"] = p.fill_rule
-                p_attrs["fill"] = p.fill
-                p_attrs["stroke"] = p.stroke or "none"
-                p_attrs["d"] = p.d
-                ET.SubElement(group, f"{{{SVG_NS}}}path", p_attrs)
-            else:
-                p_attrs = {"d": p.d}
-                if p.dashed:
-                    p_attrs["stroke-dasharray"] = "2.5 1.5"
-                ET.SubElement(group, f"{{{SVG_NS}}}path", p_attrs)
-        return len(circles) + len(paths)
+        )
+    for p in pocket_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("hp"), p.d, "inner_pockets",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
+    for p in centerline_paths:
+        ent = create_contour_or_compound_from_d(
+            _next_id("cl"), p.d, "centerlines_score",
+            fill=p.fill, fill_rule=p.fill_rule, stroke=p.stroke, dashed=p.dashed, is_typography=p.is_typography,
+        )
+        if ent is not None:
+            base_primitives.append(enrich_primitive_metadata(ent, scale_mm))
 
-    outer_count = append_layer("outer_perimeter", outer_circles, outer_paths, filled=is_contour_filled)
-    hole_svg_count = append_layer("inner_pockets", pocket_circles, pocket_paths)
-    hole_count = embedded_hole_count if resolved_mode == "contour_logo" else hole_svg_count
-    feature_count = append_layer("centerlines_score", [], centerline_paths)
+    tile_repeat_applied = False
+    doc_entities: list[GeometryEntity] = list(base_primitives)
+    if tile_repeat is not None and tile_repeat.enabled and resolved_mode != "contour_logo":
+        doc_entities, tile_repeat_applied = apply_tile_repeat_to_entities(
+            enabled=tile_repeat.enabled,
+            cols=tile_repeat.cols,
+            rows=tile_repeat.rows,
+            source_unit=tile_repeat.source_unit,
+            mirror_alternate=tile_repeat.mirror_alternate,
+            weld_tolerance_mm=tile_repeat.weld_tolerance_mm,
+            width_mm=doc_width_mm,
+            height_mm=doc_height_mm,
+            decimals=decimals,
+            entities=base_primitives,
+        )
 
-    ET.indent(root, space="  ")
-    svg_xml = f'<?xml version="1.0" encoding="UTF-8"?>\n{ET.tostring(root, encoding="unicode")}\n'
+    document = build_vector_document(
+        width_mm=doc_width_mm,
+        height_mm=doc_height_mm,
+        decimals=decimals,
+        solid_contour=solid_contour,
+        entities=doc_entities,
+        metadata=VectorDocumentMetadata(
+            resolved_mode=resolved_mode,
+            is_line_art=bool(line_art_info["is_line_art"]),
+            hollow_text_detected=hollow_text_detected,
+            estimated_stroke_width_mm=float(line_art_info["estimated_stroke_width_mm"]),
+            symmetry_mode=symmetry_mode,
+            tile_repeat_applied=tile_repeat_applied,
+            auto_grid_detected=auto_grid_detected,
+        ),
+    )
+
+    if tile_repeat_applied:
+        val_outer_circles: list[CncCircle] = []
+        val_outer_paths: list[CncPath] = []
+        val_pocket_circles: list[CncCircle] = []
+        val_pocket_paths: list[CncPath] = []
+        for prim in resolve_world_primitives(document):
+            is_outer_l = prim.layer in ("outer_perimeter", "outer_profile")
+            is_inner_l = prim.layer in ("inner_pockets", "holes")
+            if not (is_outer_l or is_inner_l):
+                continue
+            if isinstance(prim, CircleEntity):
+                c_obj = CncCircle(
+                    cx=prim.cx,
+                    cy=prim.cy,
+                    r=prim.r,
+                    layer="outer_perimeter" if is_outer_l else "inner_pockets",
+                    dashed=prim.manufacturing.dashed,
+                    fill=prim.manufacturing.fill,
+                    stroke=prim.manufacturing.stroke,
+                    is_typography=prim.semantic.is_typography,
+                )
+                (val_outer_circles if is_outer_l else val_pocket_circles).append(c_obj)
+            elif isinstance(prim, ContourEntity):
+                d_str = contour_segments_to_svg_d(prim.segments, prim.closed, decimals)
+                if d_str:
+                    p_obj = CncPath(
+                        d=d_str,
+                        layer="outer_perimeter" if is_outer_l else "inner_pockets",
+                        fill=prim.manufacturing.fill,
+                        stroke=prim.manufacturing.stroke,
+                        dashed=prim.manufacturing.dashed,
+                        is_typography=prim.semantic.is_typography,
+                    )
+                    (val_outer_paths if is_outer_l else val_pocket_paths).append(p_obj)
+        doc_counts = count_document_primitives(document)
+        outer_count = doc_counts["outer_count"]
+        hole_count = doc_counts["hole_count"]
+        feature_count = doc_counts["feature_count"]
+        line_count = doc_counts["line_count"]
+        arc_count = doc_counts["arc_count"]
+        bezier_count = doc_counts["bezier_count"]
+        circle_count = doc_counts["circle_count"]
+    else:
+        val_outer_circles = outer_circles
+        val_outer_paths = outer_paths
+        val_pocket_circles = pocket_circles
+        val_pocket_paths = pocket_paths
+        outer_count = len(outer_circles) + len(outer_paths)
+        hole_count = embedded_hole_count if resolved_mode == "contour_logo" else (len(pocket_circles) + len(pocket_paths))
+        feature_count = len(centerline_paths)
+        circle_count = len(outer_circles) + len(pocket_circles)
+
+    validation = validate_cam_manufacturability(
+        val_outer_circles,
+        val_outer_paths,
+        val_pocket_circles,
+        val_pocket_paths,
+        kerf_mm=kerf_mm,
+        min_bridge_mm=min_bridge_mm,
+        min_hole_mm=min_hole_mm,
+    )
+
+    svg_xml = serialize_vector_document_to_svg(document)
 
     centerline_svg: str | None = None
     contour_svg: str | None = None
+    centerline_document: VectorDocument | None = None
+    contour_document: VectorDocument | None = None
     dual_view_payload: dict[str, Any] | None = None
     if _generate_dual and line_art_info["is_line_art"] and resolved_mode != "contour_logo":
         if resolved_mode == "cad_centerline":
             centerline_svg = svg_xml
+            centerline_document = document
             alt_mode: ResolvedMode = (
                 "organic_curve"
                 if _has_organic_curvature_dominance(preprocessed.binary_mask, preprocessed.ink_field, preprocessed.iso_level)
@@ -5737,13 +6679,16 @@ def vectorize_cnc(
                 polygonal_tolerance_mm=polygonal_tolerance_mm,
                 tile_repeat=tile_repeat,
                 auto_grid_snap=auto_grid_snap,
+                hollow_stroke_detection=hollow_stroke_detection,
                 _preprocessed=preprocessed,
                 _edt=edt,
                 _generate_dual=False,
             )
             contour_svg = contour_res.svg
+            contour_document = contour_res.document
         else:
             contour_svg = svg_xml
+            contour_document = document
             cl_res = vectorize_cnc(
                 source=source,
                 target_width_mm=target_width_mm,
@@ -5757,11 +6702,13 @@ def vectorize_cnc(
                 polygonal_tolerance_mm=polygonal_tolerance_mm,
                 tile_repeat=tile_repeat,
                 auto_grid_snap=auto_grid_snap,
+                hollow_stroke_detection=hollow_stroke_detection,
                 _preprocessed=preprocessed,
                 _edt=edt,
                 _generate_dual=False,
             )
             centerline_svg = cl_res.svg
+            centerline_document = cl_res.document
         dual_view_payload = {
             "available": True,
             "default_view": "centerline" if resolved_mode == "cad_centerline" else "contour",
@@ -5771,8 +6718,8 @@ def vectorize_cnc(
 
     return CncVectorResult(
         svg=svg_xml,
-        width_mm=float(w_str),
-        height_mm=float(h_str),
+        width_mm=doc_width_mm,
+        height_mm=doc_height_mm,
         pixel_width=preprocessed.width,
         pixel_height=preprocessed.height,
         original_width=preprocessed.original_width,
@@ -5784,7 +6731,7 @@ def vectorize_cnc(
         hole_count=hole_count,
         feature_count=feature_count,
         line_count=line_count,
-        circle_count=len(outer_circles) + len(pocket_circles),
+        circle_count=circle_count,
         arc_count=arc_count,
         bezier_count=bezier_count,
         deduped_segments=deduped_segments,
@@ -5801,4 +6748,7 @@ def vectorize_cnc(
         centerline_svg=centerline_svg,
         contour_svg=contour_svg,
         dual_view=dual_view_payload,
+        document=document,
+        centerline_document=centerline_document,
+        contour_document=contour_document,
     )

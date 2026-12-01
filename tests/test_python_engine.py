@@ -158,10 +158,13 @@ from vectorizer import (  # noqa: E402
     _apply_tile_repeat,
     _build_path_with_arcs,
     _classify_containment_loops,
+    _collapse_ortho_corner_antialiasing,
+    _detect_horizontal_text_row_indices,
     _enforce_slot_arc_tangency,
     _ensure_winding_order,
     _extract_skeleton_chains,
     _find_sharp_corners,
+    _fit_cad_non_arc_span,
     _fit_closed_contour_hybrid,
     _fit_closed_contour_hybrid_with_stats,
     _fit_contour_segment,
@@ -177,11 +180,15 @@ from vectorizer import (  # noqa: E402
     _weld_corner_vertices,
     classify_line_art_vs_fill,
     collapse_double_wall_pocket_pair,
+    collapse_hollow_skeleton_loops,
+    collapse_line_art_double_wall_loops,
     collapse_thin_dash_loops,
     detect_engine_mode,
+    detect_hollow_outlined_strokes,
     detect_periodic_grid,
     export_dxf,
     fit_circle_taubin,
+    is_micro_feature_loop,
     merge_parallel_stroke_paths,
     snap_metric_hole_diameter,
     snap_periodic_grid_polygons,
@@ -705,7 +712,127 @@ class TestCncUpgrades(unittest.TestCase):
         snapped_obtuse = snap_sharp_apex_intersections(obtuse_poly, closed=True, scale_mm=0.1)
         self.assertEqual(len(snapped_obtuse), 5)
 
+    def test_hollow_double_wall_cube_counters_and_line_art_collapse(self) -> None:
+        def sq(x0: float, y0: float, x1: float, y1: float) -> list[tuple[float, float]]:
+            return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+        # 1. Hollow 'O' 4-level nesting (0->1->2->3) + 3-face isometric cube (4->5->[6,7,8])
+        loops = [
+            (sq(40.0, 40.0, 140.0, 160.0), 12000.0, True, -1),   # 0: outer wall outside
+            (sq(46.0, 46.0, 134.0, 154.0), 9504.0, False, 0),    # 1: outer wall inside
+            (sq(70.0, 70.0, 110.0, 130.0), 2400.0, False, 1),    # 2: counter outside
+            (sq(76.0, 76.0, 104.0, 124.0), 1344.0, False, 2),    # 3: counter inside
+            (sq(200.0, 40.0, 320.0, 160.0), 14400.0, True, -1),  # 4: cube outer
+            (sq(206.0, 46.0, 314.0, 154.0), 11664.0, False, 4),  # 5: cube inner cavity enclosing 3 faces
+            (sq(214.0, 54.0, 258.0, 98.0), 1936.0, False, 5),    # 6: cube face 1
+            (sq(262.0, 54.0, 306.0, 98.0), 1936.0, False, 5),    # 7: cube face 2
+            (sq(214.0, 102.0, 306.0, 146.0), 4048.0, False, 5),  # 8: cube face 3
+        ]
+        res = detect_hollow_outlined_strokes(loops, scale_mm=0.2)
+        self.assertTrue(res["is_hollow_outlined"])
+        # Inner counter (2,3) and all 3 cube faces (6,7,8) must NOT be wiped out
+        for keep_idx in (0, 2, 4, 6, 7, 8):
+            self.assertNotIn(keep_idx, res["suppressed_indices"])
+        for drop_idx in (1, 3, 5):
+            self.assertIn(drop_idx, res["suppressed_indices"])
+
+        # 2. collapse_hollow_skeleton_loops merges twin skeleton rings within HOLLOW_WALL_MAX_OFFSET_MM
+        collapsed_sk = collapse_hollow_skeleton_loops(
+            [(sq(10.0, 10.0, 110.0, 110.0), 10000.0), (sq(16.0, 16.0, 104.0, 104.0), 7744.0)],
+            scale_mm=0.1,
+        )
+        self.assertEqual(len(collapsed_sk), 1)
+
+        # 3. collapse_line_art_double_wall_loops preserves deep concentric inner bore (r=44 enclosing r=22)
+        la_loops = [
+            (sq(10.0, 10.0, 110.0, 110.0), 10000.0, True, -1),  # outer frame outside
+            (sq(16.0, 16.0, 104.0, 104.0), 7744.0, False, 0),   # outer frame inside (0.6mm stroke)
+            (sq(20.0, 20.0, 100.0, 100.0), 6400.0, False, 1),   # r=44 outer wall
+            (sq(25.0, 25.0, 95.0, 95.0), 4900.0, False, 2),     # r=44 inner wall (0.5mm stroke)
+            (sq(45.0, 45.0, 75.0, 75.0), 900.0, False, 3),      # r=22 outer wall (2.0mm away from r=44)
+            (sq(49.0, 49.0, 71.0, 71.0), 484.0, False, 4),      # r=22 inner wall (0.4mm stroke)
+        ]
+        sup, mids = collapse_line_art_double_wall_loops(la_loops, scale_mm=0.1, stroke_width_mm=0.6)
+        self.assertIn(1, sup)
+        self.assertIn(3, sup)
+        self.assertIn(5, sup)
+        self.assertNotIn(4, sup)
+        self.assertIn(0, mids)
+        self.assertIn(2, mids)
+        self.assertIn(4, mids)
+
+    def test_precision_bugfixes_1_to_4_and_typography_cam(self) -> None:
+        # 1. Fix #2: Ortho AA corner bevel collapse (<1.2mm -> crisp 90 deg; >=1.5mm chamfer preserved)
+        aa_stub = [(0.0, 0.0), (96.0, 0.0), (100.0, 4.0), (100.0, 100.0), (0.0, 100.0)]
+        debeveled = _collapse_ortho_corner_antialiasing(aa_stub, closed=True, scale_mm=0.15, upscale_factor=1.0)
+        self.assertEqual(len(debeveled), 4)
+        self.assertAlmostEqual(debeveled[1][0], 100.0, places=4)
+        self.assertAlmostEqual(debeveled[1][1], 0.0, places=4)
+
+        intentional_chamfer = [(0.0, 0.0), (80.0, 0.0), (100.0, 20.0), (100.0, 100.0), (0.0, 100.0)]
+        kept_chamfer = _collapse_ortho_corner_antialiasing(intentional_chamfer, closed=True, scale_mm=0.25, upscale_factor=1.0)
+        self.assertEqual(len(kept_chamfer), 5)
+
+        # 2. Fix #3: Curved non-circular profile with allow_beziers=True emits Cubic Beziers (C)
+        bowl_pts = (
+            [(50.0, 50.0), (250.0, 50.0)]
+            + [(150.0 + 100.0 * (1.0 - (t / 24.0) ** 1.4), 50.0 + (t / 24.0) * 140.0) for t in range(1, 25)]
+            + [(150.0 - 100.0 * (1.0 - (t / 24.0) ** 1.4), 190.0 - (t / 24.0) * 140.0) for t in range(0, 24)]
+        )
+        d_curv, _arcs, b_cnt, _lines, poly_curv = _build_path_with_arcs(
+            bowl_pts,
+            closed=True,
+            scale_mm=0.25,
+            epsilon_px=1.0,
+            upscale_factor=1.0,
+            angle_snap=True,
+            desired_winding="cw",
+            allow_beziers=True,
+        )
+        self.assertIsNone(poly_curv)
+        self.assertGreater(b_cnt, 0)
+        self.assertIn("C", d_curv)
+
+        # 3. Fix #4: Horizontal text row protection + tiny pinhole suppression + typography CAM exemption
+        row_bboxes = [
+            (20.0, 30.0, 100.0, 118.0, True),
+            (35.0, 45.0, 100.0, 118.0, True),
+            (50.0, 60.0, 100.0, 118.0, True),
+            (200.0, 204.0, 10.0, 14.0, True),
+        ]
+        prot = _detect_horizontal_text_row_indices(row_bboxes, scale_mm=0.25, upscale_factor=1.0)
+        self.assertIn(0, prot)
+        self.assertIn(2, prot)
+        self.assertNotIn(3, prot)
+
+        sub_glyph = [(0.0, 0.0), (8.0, 0.0), (8.0, 12.0), (0.0, 12.0)]
+        self.assertFalse(is_micro_feature_loop(sub_glyph, 96.0, 0.1, True, True, is_protected_text=True))
+        tiny_pinhole = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]
+        self.assertTrue(
+            is_micro_feature_loop(tiny_pinhole, 4.0, 0.1, False, True, is_protected_text=True, parent_stroke_mm=0.45)
+        )
+        valid_counter = [(0.0, 0.0), (6.0, 0.0), (6.0, 8.0), (0.0, 8.0)]
+        self.assertFalse(
+            is_micro_feature_loop(valid_counter, 48.0, 0.1, False, False, is_protected_text=True, parent_stroke_mm=0.45)
+        )
+
+        cam_typ = validate_cam_manufacturability(
+            outer_circles=[],
+            outer_paths=[CncPath(d="M10 10H14V18H10Z", layer="outer_perimeter", is_typography=True)],
+            pocket_circles=[CncCircle(cx=12.0, cy=14.0, r=0.2, layer="inner_pockets", is_typography=True)],
+            pocket_paths=[CncPath(d="M15 10H19V18H15Z", layer="inner_pockets", is_typography=True)],
+            kerf_mm=0.2,
+            min_bridge_mm=1.0,
+            min_hole_mm=0.8,
+        )
+        self.assertEqual(cam_typ.thin_bridge_count, 0)
+        self.assertEqual(cam_typ.sub_kerf_hole_count, 0)
+        self.assertEqual(cam_typ.micro_island_count, 0)
+        self.assertEqual(len(cam_typ.warnings), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
 

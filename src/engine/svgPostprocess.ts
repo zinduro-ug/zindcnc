@@ -1,4 +1,5 @@
 import { CncCircle, CncLayerName, CncPath, Point } from './types';
+export { serializeVectorDocumentToSvg } from './vectorDocument';
 
 export function formatCoord(val: number, decimals = 3): string {
   const factor = 10 ** decimals;
@@ -115,6 +116,7 @@ function serializeLayer(
   paths: CncPath[],
   decimals: number,
   isFilledContourLayer = false,
+  solidContour = false,
 ): string {
   let attrs: string;
   if (isFilledContourLayer) {
@@ -128,7 +130,8 @@ function serializeLayer(
       : `id="${layerId}" fill-rule="evenodd" stroke="none"`;
   } else {
     const stroke = LAYER_COLORS[layerId] ?? '#000000';
-    attrs = `id="${layerId}" fill="none" stroke="${stroke}" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round"`;
+    const dashAttr = solidContour ? ' stroke-dasharray="none"' : '';
+    attrs = `id="${layerId}" fill="none" stroke="${stroke}" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round"${dashAttr}`;
   }
 
   if (circles.length === 0 && paths.length === 0) {
@@ -142,7 +145,7 @@ function serializeLayer(
         `    <circle cx="${formatCoord(c.cx, decimals)}" cy="${formatCoord(c.cy, decimals)}" r="${formatCoord(c.r, decimals)}" fill="${c.fill}" stroke="${stroke}" />`,
       );
     } else {
-      const dashAttr = c.dashed ? ' stroke-dasharray="2.5 1.5"' : '';
+      const dashAttr = solidContour ? ' stroke-dasharray="none"' : c.dashed ? ' stroke-dasharray="2.5 1.5"' : '';
       lines.push(
         `    <circle cx="${formatCoord(c.cx, decimals)}" cy="${formatCoord(c.cy, decimals)}" r="${formatCoord(c.r, decimals)}"${dashAttr} />`,
       );
@@ -154,7 +157,7 @@ function serializeLayer(
       const stroke = p.stroke ?? 'none';
       lines.push(`    <path${rule} fill="${p.fill}" stroke="${stroke}" d="${p.d}" />`);
     } else {
-      const dashAttr = p.dashed ? ' stroke-dasharray="2.5 1.5"' : '';
+      const dashAttr = solidContour ? ' stroke-dasharray="none"' : p.dashed ? ' stroke-dasharray="2.5 1.5"' : '';
       lines.push(`    <path${dashAttr} d="${p.d}" />`);
     }
   }
@@ -171,8 +174,10 @@ export function serializeCncSvg(params: {
   pocketPaths: CncPath[];
   centerlinePaths: CncPath[];
   decimals?: number;
+  solidContour?: boolean;
 }): string {
   const decimals = params.decimals ?? 3;
+  const solidContour = Boolean(params.solidContour);
   const wStr = formatCoord(params.widthMm, decimals);
   const hStr = formatCoord(params.heightMm, decimals);
   const isContourFilled =
@@ -187,9 +192,10 @@ export function serializeCncSvg(params: {
       params.outerPaths,
       decimals,
       isContourFilled,
+      solidContour,
     ),
-    serializeLayer('inner_pockets', params.pocketCircles, params.pocketPaths, decimals),
-    serializeLayer('centerlines_score', [], params.centerlinePaths, decimals),
+    serializeLayer('inner_pockets', params.pocketCircles, params.pocketPaths, decimals, false, solidContour),
+    serializeLayer('centerlines_score', [], params.centerlinePaths, decimals, false, solidContour),
   ].join('\n');
 
   return [

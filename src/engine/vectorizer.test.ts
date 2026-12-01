@@ -4,12 +4,18 @@ import {
   alignGlobalCollinearPolygons,
   applySymmetryMode,
   applyTileRepeat,
+  collapseOrthoCornerAntialiasing,
+  detectHorizontalTextRowIndices,
   detectPeriodicGrid,
   ensureWindingOrder,
   fitCircleTaubin,
+  isMicroFeatureLoop,
+  normalizeRepeatedShapes,
+  pruneSkeletonSpurs,
   signedPolygonArea,
   snapCadAngles,
   snapMetricHoleDiameter,
+  snapNearOrthoCorners,
   snapPeriodicGridPolygons,
   weldCornerVertices,
 } from './cadGeometry.ts';
@@ -17,10 +23,19 @@ import { validateCamManufacturability } from './camValidator.ts';
 import { findSubpixelContours, morphCloseColorMask1px, quantizeDominantColors } from './colorQuantizer.ts';
 import { exportCncSvgToDxf } from './dxfExporter.ts';
 import {
+  buildExportFilename,
+  filterCncSvgLayers,
+  getAvailableExportViews,
+  hasSvgGeometryInLayers,
+  resolveExportViewPayload,
+} from './exportViews.ts';
+import {
   computeAutoMinAreaPx2,
   preprocessForCnc,
 } from './preprocessor.ts';
 import { SAMPLE_FIXTURES } from './samples.ts';
+import { extractAnchorNodesFromPathD } from './svgPostprocess.ts';
+import { vectorizeTiledNative } from './tiledVectorizer.ts';
 import { Point, RasterBuffer } from './types.ts';
 import {
   APEX_MAX_ANGLE_DEG,
@@ -31,6 +46,7 @@ import {
   LINE_ART_PERIMETER_AREA_RATIO_THRESHOLD,
   classifyLineArtVsFill,
   collapseDoubleWallPocketPair,
+  collapseHollowSkeletonLoops,
   collapseThinDashLoops,
   enforceSlotArcTangency,
   findSharpCorners,
@@ -1002,6 +1018,649 @@ test('Master Engine Spec: Line-Art Classifier, Thin-Dash Collapse, Sharp Apex Sn
     assert.ok(!sp.includes('Z'), `Collapsed dash must be open segment, not closed pill (${sp})`);
   }
 });
+
+test('Hollow 3DCenter typography & 3-face isometric cube preserve counters/ribs while Slotted Chassis Plate Dual-View has exact parity', () => {
+  // 1. collapseHollowSkeletonLoops collapses twin concentric skeleton loops within wall offset
+  const mkSq = (x0: number, y0: number, x1: number, y1: number): Point[] => [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ];
+  const outerSk = mkSq(10, 10, 110, 110);
+  const innerSk = mkSq(16, 16, 104, 104); // 6px * 0.1 = 0.6mm <= 2.2mm
+  const collapsedSk = collapseHollowSkeletonLoops(
+    [
+      { points: outerSk, area: 10000 },
+      { points: innerSk, area: 7744 },
+    ],
+    0.1,
+  );
+  assert.equal(collapsedSk.length, 1, 'Twin concentric skeleton loops within HOLLOW_WALL_MAX_OFFSET_MM collapse to 1');
+
+  // 2. Realistic hollow 'D' + 'O' (with inner counters) + 3-face isometric cube + small subtext counters
+  const w = 640;
+  const h = 400;
+  const data = new Uint8ClampedArray(w * h * 4);
+  data.fill(255);
+  const fill = (x0: number, y0: number, x1: number, y1: number, val = 0) => {
+    for (let y = Math.max(0, y0); y <= Math.min(h - 1, y1); y++) {
+      for (let x = Math.max(0, x0); x <= Math.min(w - 1, x1); x++) {
+        const idx = (y * w + x) * 4;
+        data[idx] = val;
+        data[idx + 1] = val;
+        data[idx + 2] = val;
+        data[idx + 3] = 255;
+      }
+    }
+  };
+  const line = (x0: number, y0: number, x1: number, y1: number, r = 2) => {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 2;
+    for (let s = 0; s <= steps; s++) {
+      const t = steps === 0 ? 0 : s / steps;
+      const cx = Math.round(x0 + (x1 - x0) * t);
+      const cy = Math.round(y0 + (y1 - y0) * t);
+      fill(cx - r, cy - r, cx + r, cy + r, 0);
+    }
+  };
+  // Hollow 'D' & 'O' with counter holes inside
+  fill(40, 80, 130, 220, 0);
+  fill(48, 88, 122, 212, 255);
+  fill(66, 112, 104, 188, 0);
+  fill(74, 120, 96, 180, 255);
+  fill(150, 80, 240, 220, 0);
+  fill(158, 88, 232, 212, 255);
+  fill(176, 112, 214, 188, 0);
+  fill(184, 120, 206, 180, 255);
+
+  // 3-face isometric wireframe cube with internal Y-ribs
+  const cx = 340;
+  const cy = 150;
+  const rad = 70;
+  const pts = Array.from({ length: 6 }, (_, k) => {
+    const a = (k * Math.PI) / 3 - Math.PI / 2;
+    return [Math.round(cx + Math.cos(a) * rad), Math.round(cy + Math.sin(a) * rad)] as const;
+  });
+  for (let k = 0; k < 6; k++) line(pts[k][0], pts[k][1], pts[(k + 1) % 6][0], pts[(k + 1) % 6][1], 2);
+  for (const k of [1, 3, 5]) line(cx, cy, pts[k][0], pts[k][1], 2);
+
+  // Small subtext glyphs with tiny pinhole counters filtered from inner_pockets
+  for (let g = 0; g < 8; g++) {
+    const gx = 60 + g * 24;
+    fill(gx, 260, gx + 14, 278, 0);
+    fill(gx + 5, 265, gx + 9, 273, 255);
+  }
+
+  const hollowRes = vectorizeCncRaster({ width: w, height: h, data }, 150, 'auto');
+  assert.equal(hollowRes.hollowTextDetected, true, 'Hollow outlined typography must trigger hollowTextDetected');
+  assert.equal(hollowRes.bezierCount, 0);
+  assert.equal(
+    hollowRes.holeCount,
+    5,
+    `Expected exactly 5 genuine inner pockets (D + O counters + 3 cube faces, no subtext clutter), got ${hollowRes.holeCount}`,
+  );
+
+  // 3. Slotted Chassis Plate Dual-View parity (no double-wall bloat or beveled 6-node score bar)
+  const chassis = SAMPLE_FIXTURES.find((f) => f.id === 'slotted-chassis-plate')!;
+  const chassisRes = vectorizeCncRaster(chassis.buildBuffer(), 150, 'auto');
+  assert.ok(chassisRes.dualView, 'Expected dualView payload on slotted-chassis-plate');
+  const countNodes = (svg: string) => {
+    const circles = (svg.match(/<circle\b/g) || []).length;
+    const ds = Array.from(svg.matchAll(/<path[^>]*\bd="([^"]+)"/g)).map((m) => m[1]);
+    const nodes = ds.reduce((s, d) => s + extractAnchorNodesFromD(d).length, 0);
+    const score = (svg.match(/<g id="centerlines_score"[^>]*>([\s\S]*?)<\/g>/)?.[1].match(/<path\b/g) || []).length;
+    return { circles, paths: ds.length, nodes, score };
+  };
+  const clStats = countNodes(chassisRes.dualView.centerlineSvg);
+  const ctStats = countNodes(chassisRes.dualView.contourSvg);
+  assert.deepEqual(clStats, { circles: 4, paths: 4, nodes: 18, score: 1 });
+  assert.equal(ctStats.score, 0, 'Contour View must not emit dashed centerlines_score');
+  assert.ok(ctStats.circles >= 8, `Contour View must emit inner+outer circle walls, got ${ctStats.circles}`);
+  assert.ok(ctStats.paths >= 5, `Contour View must emit true boundary paths, got ${ctStats.paths}`);
+  assert.ok(
+    chassisRes.dualView.contourSvg.includes('stroke-dasharray="none"'),
+    'Contour View must enforce solid stroke-dasharray="none"',
+  );
+  assert.ok(
+    !chassisRes.dualView.contourSvg.includes('stroke-dasharray="2.5 1.5"'),
+    'Contour View must never emit dashed lines',
+  );
+
+  // 4. Geometric Lattice Contour View must remain intact (35 paths, 34 pockets)
+  const lattice = SAMPLE_FIXTURES.find((f) => f.id === 'geometric-lattice')!;
+  const latRes = vectorizeCncRaster(lattice.buildBuffer(), 120, 'auto');
+  assert.ok(latRes.dualView);
+  assert.equal(countNodes(latRes.dualView.contourSvg).paths, 35);
+});
+
+test('Precision Bugfixes 1-4 & Hollow/Outlined Text Toggle', () => {
+  // 1. Hollow / Outlined Text toggle: OFF disables hollow collapse & hollowTextDetected; ON routes cad_centerline to EDT medial axis
+  const hw = 320;
+  const hh = 220;
+  const hBuf = new Uint8ClampedArray(hw * hh * 4);
+  hBuf.fill(255);
+  const fillBox = (x0: number, y0: number, x1: number, y1: number, val = 0) => {
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = (y * hw + x) * 4;
+        hBuf[idx] = val;
+        hBuf[idx + 1] = val;
+        hBuf[idx + 2] = val;
+        hBuf[idx + 3] = 255;
+      }
+    }
+  };
+  // Hollow 'D' and 'O' letters (6px dark hollow outline around inner counter)
+  fillBox(30, 40, 120, 170, 0);
+  fillBox(36, 46, 114, 164, 255);
+  fillBox(54, 68, 96, 142, 0);
+  fillBox(60, 74, 90, 136, 255);
+
+  fillBox(150, 40, 240, 170, 0);
+  fillBox(156, 46, 234, 164, 255);
+  fillBox(174, 68, 216, 142, 0);
+  fillBox(180, 74, 210, 136, 255);
+
+  const onRes = vectorizeCncRaster({ width: hw, height: hh, data: hBuf }, 100, 'auto', undefined, {
+    hollowStrokeDetection: true,
+  });
+  const offRes = vectorizeCncRaster({ width: hw, height: hh, data: hBuf }, 100, 'auto', undefined, {
+    hollowStrokeDetection: false,
+  });
+  assert.equal(onRes.hollowTextDetected, true, 'Hollow outlined glyphs should detect when toggle is ON');
+  assert.equal(offRes.hollowTextDetected, false, 'hollowTextDetected must be false when toggle is OFF');
+  assert.ok(
+    offRes.outerCount + offRes.holeCount > onRes.outerCount + onRes.holeCount,
+    'Disabling hollowStrokeDetection must preserve raw twin walls without collapsing',
+  );
+
+  // CAD Centerline with hollowStrokeDetection ON traces single medial axis rather than twin rings
+  const cadHollowOn = vectorizeCncRaster({ width: hw, height: hh, data: hBuf }, 100, 'cad_centerline', undefined, {
+    hollowStrokeDetection: true,
+  });
+  assert.equal(cadHollowOn.hollowTextDetected, true);
+  assert.equal(cadHollowOn.bezierCount, 0);
+  assert.ok(cadHollowOn.outerCount >= 2, 'Medial axis of hollow D and O should emit >= 2 single-wall glyph loops');
+
+  // 2. Fix #2: Ortho AA corner bevel collapse (< 1.2mm -> crisp 90 deg, >= 1.5mm -> preserved chamfer)
+  const orthoAaStub: Point[] = [
+    { x: 0, y: 0 },
+    { x: 96, y: 0 },
+    { x: 100, y: 4 }, // diagonal AA stub 5.65px * 0.15 = 0.85mm (< 1.2mm)
+    { x: 100, y: 100 },
+    { x: 0, y: 100 },
+  ];
+  const collapsedCorner = collapseOrthoCornerAntialiasing(orthoAaStub, true, 0.15, 1.0);
+  assert.equal(collapsedCorner.length, 4, 'Sub-1.2mm AA corner stub between H & V walls must collapse to 4 vertices');
+  assert.ok(Math.abs(collapsedCorner[1].x - 100) < 1e-4 && Math.abs(collapsedCorner[1].y) < 1e-4);
+
+  // Intentional 45-degree chamfer >= 1.5mm (e.g. 20px * 0.25mm = 5.0mm leg, 7.07mm diag) stays preserved
+  const intentionalChamfer: Point[] = [
+    { x: 0, y: 0 },
+    { x: 80, y: 0 },
+    { x: 100, y: 20 },
+    { x: 100, y: 100 },
+    { x: 0, y: 100 },
+  ];
+  const keptChamfer = collapseOrthoCornerAntialiasing(intentionalChamfer, true, 0.25, 1.0);
+  assert.equal(keptChamfer.length, 5, 'Intentional >=1.5mm 45-deg chamfer must remain intact');
+
+  // Orthographic Mounting Bracket fixture: Contour View has solid strokes, zero Bezier overshoot blobs, Centerline View has score
+  const bracket = SAMPLE_FIXTURES.find((f) => f.id === 'orthographic-bracket')!;
+  const bracketRes = vectorizeCncRaster(bracket.buildBuffer(), 100, 'auto');
+  assert.ok(bracketRes.dualView);
+  assert.ok(bracketRes.dualView.contourSvg.includes('stroke-dasharray="none"'));
+  assert.ok(!bracketRes.dualView.contourSvg.includes('stroke-dasharray="2.5 1.5"'));
+  assert.equal((bracketRes.dualView.contourSvg.match(/\bC/g) ?? []).length, 0, 'Bracket Contour View must not emit Bezier overshoot blobs');
+  assert.ok(bracketRes.dualView.centerlineSvg.includes('centerlines_score'));
+
+  const chassisCheck = SAMPLE_FIXTURES.find((f) => f.id === 'slotted-chassis-plate')!;
+  const chassisCheckRes = vectorizeCncRaster(chassisCheck.buildBuffer(), 100, 'auto');
+  assert.ok(chassisCheckRes.dualView);
+  assert.equal((chassisCheckRes.dualView.contourSvg.match(/\bC/g) ?? []).length, 0, 'Chassis Contour View must not emit Bezier overshoot blobs');
+
+  // 3. Fix #3: Custom Barware 3D Relief emits Cubic Beziers (C > 0) for curved coupe bowl in Auto mode, while CAD fixtures keep 0
+  const barware = SAMPLE_FIXTURES.find((f) => f.id === 'barware-3d-relief')!;
+  const barwareRes = vectorizeCncRaster(barware.buildBuffer(), 140, 'auto');
+  assert.equal(barwareRes.resolvedMode, 'polygonal_fretwork');
+  assert.ok(barwareRes.bezierCount > 0, `Expected smooth Cubic Beziers on barware coupe bowl, got ${barwareRes.bezierCount}`);
+  assert.ok(barwareRes.svg.includes('C'), 'Barware SVG output should contain smooth C Bezier commands');
+
+  const logo3d = SAMPLE_FIXTURES.find((f) => f.id === '3dcenter-logo')!;
+  const logo3dRes = vectorizeCncRaster(logo3d.buildBuffer(), 120, 'auto');
+  assert.equal(logo3dRes.bezierCount, 0, '3DCenter hollow typography must keep bezierCount === 0');
+
+  // 4. Fix #4: Horizontal text row protection + tiny pinhole suppression + zero red CAM warnings on typography
+  const textRowLoops = [
+    { minX: 20, maxX: 30, minY: 100, maxY: 118, isOuter: true },
+    { minX: 35, maxX: 45, minY: 100, maxY: 118, isOuter: true },
+    { minX: 50, maxX: 60, minY: 100, maxY: 118, isOuter: true },
+    { minX: 65, maxX: 75, minY: 100, maxY: 118, isOuter: true },
+    { minX: 200, maxX: 204, minY: 10, maxY: 14, isOuter: true }, // isolated stray speck
+  ];
+  const protectedRows = detectHorizontalTextRowIndices(textRowLoops, 0.25, 1.0);
+  assert.ok(protectedRows.has(0) && protectedRows.has(3), 'Horizontally aligned text glyphs must be protected');
+  assert.ok(!protectedRows.has(4), 'Isolated stray speck must not be treated as text row');
+
+  // Protected sub-text glyph survives even under hasLargerOuter, while <0.35mm pinhole counter drops & >=0.35mm counter stays
+  const subGlyphPts: Point[] = [
+    { x: 0, y: 0 },
+    { x: 8, y: 0 },
+    { x: 8, y: 12 },
+    { x: 0, y: 12 },
+  ]; // 0.8mm x 1.2mm (under normal MIN_MICRO_FEATURE_MM2 if unprotected)
+  assert.equal(
+    isMicroFeatureLoop(subGlyphPts, 96, 0.1, true, true, { isProtectedText: true }),
+    false,
+    'Horizontal text-row outer glyph must survive area pruning',
+  );
+  const tinyCounterPts: Point[] = [
+    { x: 0, y: 0 },
+    { x: 2, y: 0 },
+    { x: 2, y: 2 },
+    { x: 0, y: 2 },
+  ]; // 0.2mm x 0.2mm (< 0.35mm)
+  assert.equal(
+    isMicroFeatureLoop(tinyCounterPts, 4, 0.1, false, true, { isProtectedText: true, parentStrokeMm: 0.45 }),
+    true,
+    'Sub-0.35mm pinhole inside thin text glyph must be suppressed',
+  );
+  const validCounterPts: Point[] = [
+    { x: 0, y: 0 },
+    { x: 6, y: 0 },
+    { x: 6, y: 8 },
+    { x: 0, y: 8 },
+  ]; // 0.6mm x 0.8mm (>= 0.35mm)
+  assert.equal(
+    isMicroFeatureLoop(validCounterPts, 48, 0.1, false, false, { isProtectedText: true, parentStrokeMm: 0.45 }),
+    false,
+    'Legible >=0.35mm text counter must be preserved',
+  );
+
+  // CAM validator exempts typography paths/circles from sub-kerf/thin-bridge hazards
+  const camTyp = validateCamManufacturability({
+    outerCircles: [],
+    outerPaths: [{ d: 'M10 10H14V18H10Z', layer: 'outer_perimeter', isTypography: true }],
+    pocketCircles: [{ cx: 12, cy: 14, r: 0.2, layer: 'inner_pockets', isTypography: true }],
+    pocketPaths: [{ d: 'M15 10H19V18H15Z', layer: 'inner_pockets', isTypography: true }],
+    kerfMm: 0.2,
+    minBridgeMm: 1.0,
+    minHoleMm: 0.8,
+  });
+  assert.equal(camTyp.warnings.length, 0, 'Typography glyphs must not trigger red CNC CAM hazard warnings');
+});
+
+test('Export Views: Centerline Only, Contour Only, and single-layer SVG/DXF extraction', () => {
+  const bracket = SAMPLE_FIXTURES.find((f) => f.id === 'orthographic-bracket')!;
+  const res = vectorizeCncRaster(bracket.buildBuffer(), 100, 'auto');
+  assert.ok(res.dualView?.available);
+
+  const opts = getAvailableExportViews(res, 'split');
+  assert.equal(opts.find((o) => o.id === 'centerline_only')?.available, true);
+  assert.equal(opts.find((o) => o.id === 'contour_only')?.available, true);
+  assert.equal(opts.find((o) => o.id === 'outer_only')?.available, true);
+  assert.equal(opts.find((o) => o.id === 'pockets_only')?.available, true);
+  assert.equal(opts.find((o) => o.id === 'score_only')?.available, true);
+
+  // Centerline View Only returns single-path centerlineSvg even when viewport is in split or contour mode
+  const clOnly = resolveExportViewPayload({
+    exportView: 'centerline_only',
+    dualViewMode: 'contour',
+    result: res,
+  });
+  assert.equal(clOnly.svg, res.dualView.centerlineSvg);
+  assert.equal(clOnly.suffix, 'centerline');
+  assert.equal(
+    buildExportFilename('orthographic-bracket', 100, clOnly.suffix, 'svg'),
+    'orthographic-bracket-100mm-centerline.svg',
+  );
+  assert.ok(exportCncSvgToDxf(clOnly.svg).includes('ETCH_SCORE'));
+
+  // Contour View Only returns solid boundary contourSvg without centerlines_score
+  const ctOnly = resolveExportViewPayload({
+    exportView: 'contour_only',
+    dualViewMode: 'centerline',
+    result: res,
+  });
+  assert.equal(ctOnly.svg, res.dualView.contourSvg);
+  assert.equal(ctOnly.suffix, 'contour');
+  assert.equal(hasSvgGeometryInLayers(ctOnly.svg, ['centerlines_score']), false);
+  assert.ok(exportCncSvgToDxf(ctOnly.svg).includes('OUTER_CUT'));
+
+  const dxfEntities = (dxf: string) => dxf.split('\nENTITIES\n')[1] ?? '';
+
+  // Layer-filtered views isolate exact <g> layers cleanly
+  const outerOnly = resolveExportViewPayload({
+    exportView: 'outer_only',
+    dualViewMode: 'split',
+    result: res,
+  });
+  assert.equal(hasSvgGeometryInLayers(outerOnly.svg, ['outer_perimeter']), true);
+  assert.equal(hasSvgGeometryInLayers(outerOnly.svg, ['inner_pockets', 'centerlines_score']), false);
+  const outerDxfEntities = dxfEntities(exportCncSvgToDxf(outerOnly.svg));
+  assert.ok(
+    outerDxfEntities.includes('OUTER_CUT') &&
+      !outerDxfEntities.includes('INNER_POCKET') &&
+      !outerDxfEntities.includes('ETCH_SCORE'),
+  );
+
+  const scoreOnly = resolveExportViewPayload({
+    exportView: 'score_only',
+    dualViewMode: 'contour',
+    result: res,
+  });
+  assert.equal(hasSvgGeometryInLayers(scoreOnly.svg, ['centerlines_score']), true);
+  assert.equal(hasSvgGeometryInLayers(scoreOnly.svg, ['outer_perimeter', 'inner_pockets']), false);
+  const scoreDxfEntities = dxfEntities(exportCncSvgToDxf(scoreOnly.svg));
+  assert.ok(scoreDxfEntities.includes('ETCH_SCORE') && !scoreDxfEntities.includes('OUTER_CUT'));
+
+  // Non-dual-view fixture uses fallback centerline builder cleanly when requesting Centerline View Only
+  const barware = SAMPLE_FIXTURES.find((f) => f.id === 'barware-3d-relief')!;
+  const barBuf = barware.buildBuffer();
+  const barRes = vectorizeCncRaster(barBuf, 120, 'auto');
+  assert.equal(barRes.dualView, null);
+  const barCl = resolveExportViewPayload({
+    exportView: 'centerline_only',
+    dualViewMode: 'split',
+    result: barRes,
+    getFallbackCenterlineSvg: () => vectorizeCncRaster(barBuf, 120, 'cad_centerline', barRes.preprocessed, { _skipDualView: true }).svg,
+  });
+  assert.ok(barCl.svg.includes('<svg') && !barCl.svg.includes('C'));
+
+  // Direct filterCncSvgLayers preserves viewBox and width/height
+  const filtered = filterCncSvgLayers(res.svg, ['inner_pockets']);
+  assert.ok(filtered.includes('viewBox="0 0 100 65.625"'));
+  assert.ok(filtered.includes('id="inner_pockets"') && !filtered.includes('id="outer_perimeter"'));
+});
+
+test('VectorForge 5-Part Upgrade: Scale Invariance, 90° Corner Snap, Spur/Text/Hollow Handling, Node Parity, Contour Filters & Guarded Shape Clustering', () => {
+  // 1. Scale-invariant preprocessing & geometry across small (100-120mm) and large (1000mm) target widths
+  const bracket = SAMPLE_FIXTURES.find((f) => f.id === 'orthographic-bracket')!;
+  const bBuf = bracket.buildBuffer();
+  const baseBracket = vectorizeCncRaster(bBuf, 100, 'auto');
+  for (const wMm of [110, 120, 1000]) {
+    const r = vectorizeCncRaster(bBuf, wMm, 'auto');
+    assert.equal(r.resolvedMode, baseBracket.resolvedMode);
+    assert.equal(r.lineCount, baseBracket.lineCount, `lineCount drifted at W=${wMm}mm`);
+    assert.equal(r.circleCount, baseBracket.circleCount, `circleCount drifted at W=${wMm}mm`);
+    assert.equal(r.arcCount, 0);
+    assert.equal(r.bezierCount, 0);
+    assert.equal(r.featureCount, baseBracket.featureCount, `dashed/score count drifted at W=${wMm}mm`);
+    assert.ok(Math.abs(r.widthMm - wMm) < 0.05);
+  }
+
+  // Near-90° corner snapping locks ~3.5° ortho drift cleanly while pinning open endpoints
+  const tiltedRect: Point[] = [
+    { x: 10, y: 10 },
+    { x: 110, y: 15 }, // +2.86° drift
+    { x: 105, y: 85 }, // -4.08° drift
+    { x: 5, y: 80 }, // +2.86° drift
+  ];
+  const orthoLocked = snapNearOrthoCorners(tiltedRect, true, 1.0, 4.5);
+  assert.equal(orthoLocked.length, 4);
+  assert.ok(Math.abs(orthoLocked[0].y - orthoLocked[1].y) < 1e-4, 'Top edge must lock horizontal');
+  assert.ok(Math.abs(orthoLocked[1].x - orthoLocked[2].x) < 1e-4, 'Right edge must lock vertical');
+  assert.ok(Math.abs(orthoLocked[2].y - orthoLocked[3].y) < 1e-4, 'Bottom edge must lock horizontal');
+  assert.ok(Math.abs(orthoLocked[3].x - orthoLocked[0].x) < 1e-4, 'Left edge must lock vertical');
+
+  const openCorner: Point[] = [
+    { x: 10, y: 10 },
+    { x: 100, y: 14 },
+    { x: 103, y: 90 },
+  ];
+  const snappedOpen = snapNearOrthoCorners(openCorner, false, 1.0, 4.5);
+  assert.deepEqual(snappedOpen[0], { x: 10, y: 10 }, 'Open chain start must remain pinned');
+  assert.deepEqual(snappedOpen[2], { x: 103, y: 90 }, 'Open chain end must remain pinned');
+  assert.ok(Math.abs(snappedOpen[1].y - 10) < 1e-4 && Math.abs(snappedOpen[1].x - 103) < 1e-4);
+
+  // 2. Centerline spur pruning, chain stitching, star fretwork, small text preservation & skipContourView
+  const spurChains = [
+    {
+      points: [
+        { x: 0, y: 0 },
+        { x: 50, y: 0 },
+      ],
+      closed: false,
+    },
+    {
+      points: [
+        { x: 50, y: 0 },
+        { x: 50, y: 50 },
+        { x: 0, y: 50 },
+        { x: 0, y: 0 },
+      ],
+      closed: false,
+    },
+    {
+      // Short 4px whisker spur attached at junction (50, 0)
+      points: [
+        { x: 50, y: 0 },
+        { x: 53, y: -2.5 },
+      ],
+      closed: false,
+    },
+  ];
+  const pruned = pruneSkeletonSpurs(spurChains, 8);
+  assert.equal(pruned.length, 1, 'Short spur must prune and stitch remaining chains into 1 loop');
+  assert.equal(pruned[0].closed, true);
+
+  // Synthetic 5-point star line-art in cad_centerline with skipContourView
+  const sw = 320;
+  const sh = 320;
+  const sData = new Uint8ClampedArray(sw * sh * 4).fill(255);
+  const drawThickLine = (x0: number, y0: number, x1: number, y1: number, rad = 2) => {
+    const steps = Math.ceil(Math.hypot(x1 - x0, y1 - y0) * 2);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / Math.max(1, steps);
+      const cx = Math.round(x0 + (x1 - x0) * t);
+      const cy = Math.round(y0 + (y1 - y0) * t);
+      for (let dy = -rad; dy <= rad; dy++) {
+        for (let dx = -rad; dx <= rad; dx++) {
+          if (dx * dx + dy * dy <= rad * rad) {
+            const px = cx + dx;
+            const py = cy + dy;
+            if (px >= 0 && px < sw && py >= 0 && py < sh) {
+              const idx = (py * sw + px) * 4;
+              sData[idx] = 0;
+              sData[idx + 1] = 0;
+              sData[idx + 2] = 0;
+            }
+          }
+        }
+      }
+    }
+  };
+  const starPts = Array.from({ length: 10 }, (_, k) => {
+    const a = (k * Math.PI) / 5 - Math.PI / 2;
+    const r = k % 2 === 0 ? 110 : 48;
+    return [160 + Math.cos(a) * r, 160 + Math.sin(a) * r];
+  });
+  for (let k = 0; k < 10; k++) {
+    drawThickLine(starPts[k][0], starPts[k][1], starPts[(k + 1) % 10][0], starPts[(k + 1) % 10][1], 2);
+  }
+  const starRes = vectorizeCncRaster({ width: sw, height: sh, data: sData }, 110, 'cad_centerline', undefined, {
+    skipContourView: true,
+  });
+  assert.equal(starRes.outerCount, 1, '5-point star line-art must trace as 1 continuous closed loop');
+  assert.equal(starRes.featureCount, 0, 'Star line-art must emit zero stray spur fragments');
+  assert.equal(starRes.bezierCount, 0);
+  assert.equal(starRes.dualView, null);
+  assert.equal(starRes.contourSvg, null);
+  const skipOpts = getAvailableExportViews(starRes, 'centerline');
+  assert.equal(skipOpts.find((o) => o.id === 'contour_only')?.available, false);
+
+  // Small horizontal text row preserved in cad_centerline + standalone 5px hollow-rect stays non-hollow
+  const tw = 360;
+  const th = 220;
+  const tData = new Uint8ClampedArray(tw * th * 4).fill(255);
+  const fillT = (x0: number, y0: number, x1: number, y1: number, v = 0) => {
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = (y * tw + x) * 4;
+        tData[idx] = v;
+        tData[idx + 1] = v;
+        tData[idx + 2] = v;
+      }
+    }
+  };
+  // Single 5px closed outer frame + 6 small solid text blocks ('L'/'T' glyphs) along baseline
+  fillT(20, 20, 340, 145, 0);
+  fillT(25, 25, 335, 140, 255);
+  for (let g = 0; g < 6; g++) {
+    const gx = 40 + g * 26;
+    fillT(gx, 165, gx + 4, 185, 0);
+    fillT(gx, 181, gx + 14, 185, 0);
+  }
+  const textCadRes = vectorizeCncRaster({ width: tw, height: th, data: tData }, 110, 'cad_centerline');
+  assert.equal(textCadRes.hollowTextDetected, false, 'Single closed frame + solid glyphs must not false-trigger hollow text');
+  assert.ok(
+    textCadRes.outerCount + textCadRes.featureCount >= 7,
+    `Expected frame + >=6 preserved small text glyphs, got outer=${textCadRes.outerCount} score=${textCadRes.featureCount}`,
+  );
+
+  // 3. Overlay Diff node parser parity & Contour View slot arc/bar parity
+  const relPath = 'm10 10h20v10a5 5 0 0 1 -5 5h-15z M50 50c5 0 10 5 10 10z';
+  const parsedNodes = extractAnchorNodesFromPathD(relPath, 0.04);
+  assert.equal(parsedNodes.length, 7, 'extractAnchorNodesFromPathD must resolve all 5 + 2 relative/compound anchors');
+  assert.equal(extractAnchorNodesFromPathD('M10 10H30V25H10V10Z', 0.04).length, 4, 'Closing seam vertex returning to M must dedupe to 4');
+
+  const chassis = SAMPLE_FIXTURES.find((f) => f.id === 'slotted-chassis-plate')!;
+  const chassis120 = vectorizeCncRaster(chassis.buildBuffer(), 120, 'auto');
+  const contourSlotPaths = Array.from(
+    chassis120.dualView!.contourSvg.matchAll(/<path[^>]*\bd="([^"]+)"/g),
+  ).map((m) => m[1]);
+  const arcSlotPaths = contourSlotPaths.filter((d) => d.includes('A'));
+  assert.equal(arcSlotPaths.length, 4, 'Expected 2 outer + 2 inner slot paths with A arcs in Contour View');
+  for (const sp of arcSlotPaths) {
+    assert.equal((sp.match(/A/g) ?? []).length, 2, `Expected 2 A arcs per slot wall (${sp})`);
+    assert.equal(extractAnchorNodesFromPathD(sp).length, 4, `Expected 4 anchor nodes per slot wall (${sp})`);
+  }
+  assert.equal(
+    contourSlotPaths.reduce((s, d) => s + (d.match(/C/g) ?? []).length, 0),
+    0,
+    'Contour View straight bars and walls must emit zero Cubic Bezier blobs',
+  );
+
+  // 4. Optional Inner / Outer Contour Stripping Filter
+  const outerOnlyRes = vectorizeCncRaster(chassis.buildBuffer(), 120, 'polygonal_fretwork', undefined, {
+    contourFilter: 'outer_only',
+  });
+  assert.equal(outerOnlyRes.outerCount, 1);
+  assert.equal(outerOnlyRes.holeCount, 0);
+  assert.equal(hasSvgGeometryInLayers(outerOnlyRes.svg, ['inner_pockets']), false);
+
+  const innerOnlyRes = vectorizeCncRaster(chassis.buildBuffer(), 120, 'polygonal_fretwork', undefined, {
+    contourFilter: 'inner_only',
+  });
+  assert.equal(innerOnlyRes.outerCount, 0);
+  assert.ok(innerOnlyRes.holeCount >= 10);
+  assert.equal(hasSvgGeometryInLayers(innerOnlyRes.svg, ['outer_perimeter']), false);
+
+  const logo3d = SAMPLE_FIXTURES.find((f) => f.id === '3dcenter-logo')!;
+  const logoOuterOnly = vectorizeCncRaster(logo3d.buildBuffer(), 100, 'contour_logo', undefined, {
+    contourFilter: 'outer_only',
+  });
+  assert.equal(logoOuterOnly.holeCount, 0, 'contour_logo outer_only must strip embedded evenodd counter holes');
+
+  // 5. Guarded Repeated-Shape Normalization (clusters rotated/translated matches, rejects mismatched shapes)
+  const makeDiamond = (cx: number, cy: number, rx: number, ry: number, rotDeg: number): Point[] => {
+    const rad = (rotDeg * Math.PI) / 180;
+    return [
+      { x: rx, y: 0 },
+      { x: 0, y: ry },
+      { x: -rx, y: 0 },
+      { x: 0, y: -ry },
+    ].map((p) => ({
+      x: cx + p.x * Math.cos(rad) - p.y * Math.sin(rad),
+      y: cy + p.x * Math.sin(rad) + p.y * Math.cos(rad),
+    }));
+  };
+  const d1 = makeDiamond(50, 50, 18, 10, 0);
+  const d2 = makeDiamond(120, 50, 18, 10, 35);
+  const d3 = makeDiamond(190, 50, 18, 10, 70);
+  const d4MismatchRect: Point[] = [
+    { x: 240, y: 40 },
+    { x: 276, y: 40 },
+    { x: 276, y: 60 },
+    { x: 240, y: 60 },
+  ];
+  const clusterRes = normalizeRepeatedShapes([d1, d2, d3, d4MismatchRect], { upscaleFactor: 1 });
+  assert.equal(clusterRes.clusterCount, 1);
+  assert.equal(clusterRes.replacedCount, 2);
+  assert.deepEqual(clusterRes.polys[3], d4MismatchRect, 'Mismatched rectangle must never be replaced');
+
+  const lattice = SAMPLE_FIXTURES.find((f) => f.id === 'geometric-lattice')!;
+  const latticeNorm = vectorizeCncRaster(lattice.buildBuffer(), 120, 'polygonal_fretwork', undefined, {
+    normalizeRepeatedShapes: true,
+  });
+  assert.equal(latticeNorm.outerCount, 1);
+  assert.equal(latticeNorm.holeCount, 34);
+});
+
+test('Canonical VectorDocument preserves confidence, sourceRegion, tileIndex, and prunes unreferenced tile prototypes on contourFilter', () => {
+  const bracket = SAMPLE_FIXTURES.find((f) => f.id === 'orthographic-bracket')!;
+  const res = vectorizeCncRaster(bracket.buildBuffer(), 100, 'auto', undefined, {
+    symmetryMode: 'mirror_x',
+  });
+  assert.ok(res.document);
+  assert.equal(res.document.metadata?.symmetryMode, 'mirror_x');
+  assert.equal(res.document.metadata?.tileRepeatApplied, false);
+  const entitiesWithMeta = res.document.entities.filter(
+    (e) => e.confidence !== undefined && e.sourceRegion !== undefined,
+  );
+  assert.ok(entitiesWithMeta.length >= 1, 'Expected confidence and sourceRegion metadata on canonical entities');
+  assert.ok(
+    entitiesWithMeta.every((e) => (e.confidence ?? 0) > 0 && (e.confidence ?? 2) <= 1),
+    'Confidence values must stay normalized within (0, 1]',
+  );
+
+  // TileRepeat + contourFilter('outer_only') must prune unused __proto__ entities
+  const chassis = SAMPLE_FIXTURES.find((f) => f.id === 'slotted-chassis-plate')!;
+  const tiledOuterOnly = vectorizeCncRaster(chassis.buildBuffer(), 120, 'polygonal_fretwork', undefined, {
+    tileRepeat: { enabled: true, cols: 2, rows: 2, sourceUnit: 'top_left', mirrorAlternate: false, weldToleranceMm: 0.05 },
+    contourFilter: 'outer_only',
+  });
+  assert.ok(tiledOuterOnly.document);
+  assert.equal(tiledOuterOnly.holeCount, 0);
+  const danglingProtos = tiledOuterOnly.document.entities.filter(
+    (e) => e.parentId === '__proto__' && !tiledOuterOnly.document!.entities.some((o) => o.kind === 'instance' && o.sourceId === e.id),
+  );
+  assert.equal(danglingProtos.length, 0, 'Filtered __proto__ prototypes without active instances must be pruned');
+
+  // Native tiled vectorizer stamps global sourceRegion including tileIndex
+  const bigBuf: RasterBuffer = {
+    width: 1280,
+    height: 960,
+    data: new Uint8ClampedArray(1280 * 960 * 4).fill(255),
+  };
+  for (let y = 120; y < 840; y++) {
+    for (let x = 140; x < 1140; x++) {
+      if (x < 156 || x > 1124 || y < 136 || y > 824) {
+        const idx = (y * 1280 + x) * 4;
+        bigBuf.data[idx] = 0;
+        bigBuf.data[idx + 1] = 0;
+        bigBuf.data[idx + 2] = 0;
+      }
+    }
+  }
+  const tiledRes = vectorizeTiledNative({
+    source: bigBuf,
+    targetWidthMm: 200,
+    mode: 'polygonal_fretwork',
+    options: {},
+    vectorizeTileFn: vectorizeCncRaster,
+  });
+  assert.ok(tiledRes.document);
+  assert.ok(
+    tiledRes.document.entities.some((e) => e.sourceRegion?.tileIndex !== undefined),
+    'Tiled vectorizer entities must carry sourceRegion.tileIndex',
+  );
+});
+
+
+
+
+
 
 
 
