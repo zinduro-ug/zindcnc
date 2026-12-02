@@ -1,11 +1,11 @@
-import { ArrowRight, Eraser, RotateCcw, Sparkles, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, Eraser, Loader2, RotateCcw, Sparkles, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_PRE_CLEANUP_OPTIONS,
   PreCleanupOptions,
+  PreCleanupResult,
   runPreCleanupPipeline,
 } from '../engine/preCleanup';
-import { rasterBufferToDataUrl } from '../engine/samples';
 import { RasterBuffer } from '../engine/types';
 
 export type PreCleanupModalMode = 'handoff' | 'cleanup';
@@ -15,11 +15,32 @@ interface PreCleanupModalProps {
   mode: PreCleanupModalMode;
   fileName: string;
   rawRaster: RasterBuffer | null;
+  rawRasterKey?: string;
   rawPreviewUrl: string;
+  runPreCleanupAsync?: (
+    rawRaster: RasterBuffer,
+    rawRasterKey: string,
+    options: PreCleanupOptions,
+  ) => Promise<PreCleanupResult>;
   onSendDirect: () => void;
   onSwitchToCleanup: () => void;
   onSendCleaned: (cleanedRaster: RasterBuffer, cleanedPreviewUrl: string) => void;
   onClose: () => void;
+}
+
+async function rasterBufferToBlobUrl(buffer: RasterBuffer): Promise<string> {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, buffer.width);
+  canvas.height = Math.max(1, buffer.height);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  const safeCopy = new Uint8ClampedArray(buffer.data.length);
+  safeCopy.set(buffer.data);
+  ctx.putImageData(new ImageData(safeCopy, buffer.width, buffer.height), 0, 0);
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), 'image/png'),
+  );
+  return blob ? URL.createObjectURL(blob) : '';
 }
 
 export function PreCleanupModal({
@@ -27,34 +48,85 @@ export function PreCleanupModal({
   mode,
   fileName,
   rawRaster,
+  rawRasterKey,
   rawPreviewUrl,
+  runPreCleanupAsync,
   onSendDirect,
   onSwitchToCleanup,
   onSendCleaned,
   onClose,
 }: PreCleanupModalProps) {
   const [options, setOptions] = useState<PreCleanupOptions>(DEFAULT_PRE_CLEANUP_OPTIONS);
+  const [cleanupResult, setCleanupResult] = useState<PreCleanupResult | null>(null);
+  const [isCleaning, setIsCleaning] = useState<boolean>(false);
   const [afterUrl, setAfterUrl] = useState<string>(rawPreviewUrl);
+  const ownedBlobUrlRef = useRef<string | null>(null);
+  const runSeqRef = useRef<number>(0);
+
+  const revokeOwnedAfterUrl = () => {
+    if (ownedBlobUrlRef.current) {
+      URL.revokeObjectURL(ownedBlobUrlRef.current);
+      ownedBlobUrlRef.current = null;
+    }
+  };
 
   useEffect(() => {
     if (open) {
       setOptions(DEFAULT_PRE_CLEANUP_OPTIONS);
+      setCleanupResult(null);
+      revokeOwnedAfterUrl();
+      setAfterUrl(rawPreviewUrl);
+    } else {
+      revokeOwnedAfterUrl();
     }
-  }, [open, rawRaster]);
-
-  const cleanupResult = useMemo(() => {
-    if (!open || mode !== 'cleanup' || !rawRaster) return null;
-    return runPreCleanupPipeline(rawRaster, options);
-  }, [open, mode, rawRaster, options]);
+  }, [open, rawRaster, rawPreviewUrl]);
 
   useEffect(() => {
-    if (!cleanupResult) {
-      setAfterUrl(rawPreviewUrl);
+    return () => {
+      revokeOwnedAfterUrl();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || mode !== 'cleanup' || !rawRaster) {
+      setIsCleaning(false);
       return;
     }
-    const url = rasterBufferToDataUrl(cleanupResult.cleaned);
-    setAfterUrl(url || rawPreviewUrl);
-  }, [cleanupResult, rawPreviewUrl]);
+
+    let cancelled = false;
+    const seq = ++runSeqRef.current;
+    const key = rawRasterKey ?? `${fileName}-${rawRaster.width}x${rawRaster.height}`;
+    setIsCleaning(true);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = runPreCleanupAsync
+          ? await runPreCleanupAsync(rawRaster, key, options)
+          : runPreCleanupPipeline(rawRaster, options);
+        if (cancelled || seq !== runSeqRef.current) return;
+        const blobUrl = await rasterBufferToBlobUrl(res.cleaned);
+        if (cancelled || seq !== runSeqRef.current) {
+          if (blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        revokeOwnedAfterUrl();
+        if (blobUrl.startsWith('blob:')) {
+          ownedBlobUrlRef.current = blobUrl;
+        }
+        setCleanupResult(res);
+        setAfterUrl(blobUrl || rawPreviewUrl);
+      } finally {
+        if (!cancelled && seq === runSeqRef.current) {
+          setIsCleaning(false);
+        }
+      }
+    }, 45);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, mode, rawRaster, rawRasterKey, fileName, options, rawPreviewUrl, runPreCleanupAsync]);
 
   if (!open || !rawRaster) return null;
 
@@ -270,8 +342,13 @@ export function PreCleanupModal({
                 <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
                   AFTER (CLEANED PREVIEW)
                 </span>
-                <span className="tabular-nums">
-                  {cleanupResult ? `${cleanupResult.stats.elapsedMs.toFixed(0)} ms` : '—'}
+                <span className="tabular-nums inline-flex items-center gap-1.5">
+                  {isCleaning && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {isCleaning
+                    ? 'Cleaning...'
+                    : cleanupResult
+                      ? `${cleanupResult.stats.elapsedMs.toFixed(0)} ms`
+                      : '—'}
                 </span>
               </div>
               <div className="flex-1 min-h-[300px] max-h-[420px] rounded bg-[#FFFFFF] border border-[#E5E7EB] dark:border-[#232C3B] p-2 flex items-center justify-center overflow-hidden">
@@ -300,6 +377,8 @@ export function PreCleanupModal({
                   {cleanupResult.stats.backgroundPixelsCleaned.toLocaleString()} smudge px whitened ·{' '}
                   {cleanupResult.stats.gapsHealedCount} gap px healed
                 </span>
+              ) : isCleaning ? (
+                <span>Running cleanup preview in background...</span>
               ) : (
                 <span>Ready</span>
               )}
@@ -316,9 +395,12 @@ export function PreCleanupModal({
               <button
                 type="button"
                 data-testid="vf-cleanup-send"
-                disabled={!cleanupResult}
+                disabled={!cleanupResult || isCleaning}
                 onClick={() => {
                   if (!cleanupResult) return;
+                  if (ownedBlobUrlRef.current === afterUrl) {
+                    ownedBlobUrlRef.current = null;
+                  }
                   onSendCleaned(cleanupResult.cleaned, afterUrl);
                 }}
                 className="h-8 px-4 rounded-md bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] text-[12px] font-medium flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 cursor-pointer"

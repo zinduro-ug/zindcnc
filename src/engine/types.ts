@@ -303,6 +303,69 @@ export interface TextRegionDiagnostic {
   glyphs: GlyphTopologyDiagnostic[];
 }
 
+export type PatternTransformKind =
+  | 'identity'
+  | 'translation'
+  | 'rotation'
+  | 'mirror_x'
+  | 'mirror_y'
+  | 'mirror_diag'
+  | 'scale'
+  | 'similarity';
+
+export type PatternInstanceStatus =
+  | 'exemplar'
+  | 'propagated_verified'
+  | 'recovered_detail'
+  | 'variant_preserved'
+  | 'rejected_low_evidence'
+  | 'disabled_by_user';
+
+export interface PatternInstanceDiagnostic {
+  instanceId: string;
+  unitId: string;
+  status: PatternInstanceStatus;
+  transformKind: PatternTransformKind;
+  rotationDeg: number;
+  scale: number;
+  mirrored: boolean;
+  similarityScore: number;
+  nccScore: number;
+  contourSimilarity: number;
+  iouBeforeMm2Ratio: number;
+  iouAfter: number;
+  sourceQualityScore: number;
+  ambiguityScore: number;
+  note?: string;
+}
+
+export interface PatternGroupDiagnostic {
+  groupId: string;
+  label: string;
+  regionId: number;
+  motifKind: 'organic_motif' | 'circle_array' | 'cad_feature' | 'typography_repeat';
+  exemplarUnitId: string;
+  exemplarScore: number;
+  instanceCount: number;
+  verifiedCount: number;
+  recoveredCount: number;
+  variantCount: number;
+  rejectedCount: number;
+  hasNestedSubMotifs: boolean;
+  nestedSubMotifCount: number;
+  rotationalSymmetryOrder: number;
+  periodicGrid?: {
+    cols: number;
+    rows: number;
+    dxMm: number;
+    dyMm: number;
+  } | null;
+  enabled: boolean;
+  disabledByUser: boolean;
+  confidence: number;
+  instances: PatternInstanceDiagnostic[];
+}
+
 export interface RegionalAnalysisSummary {
   enabled: boolean;
   usedMixedPipeline: boolean;
@@ -313,6 +376,7 @@ export interface RegionalAnalysisSummary {
   regions: RegionDiagnostic[];
   summaryLines: string[];
   typographyRegions?: TextRegionDiagnostic[];
+  patternGroups?: PatternGroupDiagnostic[];
 }
 
 export type SharpenMode = 'off' | 'auto' | 'force';
@@ -370,6 +434,10 @@ export interface VectorizeOptions {
   regionalAnalysis?: boolean;
   /** Force multi-specialist regional reconstruction merge even when only one specialist dominates. */
   forceRegionalMerge?: boolean;
+  /** Enable deterministic Pattern Reconstruction Engine (default true). */
+  enablePatternEngine?: boolean;
+  /** Pattern group IDs whose canonical propagation is disabled by user (falls back to Stage A per-instance geometry). */
+  disabledPatternGroupIds?: string[];
   /** Internal recursion guard when generating synchronized Dual-View SVGs. */
   _skipDualView?: boolean;
   /** Internal recursion guard for tile sub-runs. */

@@ -454,6 +454,11 @@ function dedupeContour(pts: Point[], minStep = 0.28): Point[] {
   return cleaned;
 }
 
+const subpixelContoursCache = new WeakMap<
+  Float32Array | Uint8Array,
+  Array<{ width: number; height: number; isoLevel: number; outsideValue: number; contours: Point[][] }>
+>();
+
 /**
  * Continuous sub-pixel Marching Squares contour tracer using linear interpolation
  * along anti-aliased edge gradients and zero-allocation integer edge keys.
@@ -465,6 +470,20 @@ export function findSubpixelContours(
   isoLevel: number,
   outsideValue = 0,
 ): Point[][] {
+  const cachedEntries = subpixelContoursCache.get(scalarField);
+  if (cachedEntries) {
+    for (const entry of cachedEntries) {
+      if (
+        entry.width === width &&
+        entry.height === height &&
+        Math.abs(entry.isoLevel - isoLevel) < 1e-6 &&
+        Math.abs(entry.outsideValue - outsideValue) < 1e-6
+      ) {
+        return entry.contours.slice();
+      }
+    }
+  }
+
   const val = (x: number, y: number): number => {
     if (x < 0 || x >= width || y < 0 || y >= height) return outsideValue;
     return scalarField[y * width + x];
@@ -593,5 +612,9 @@ export function findSubpixelContours(
       contours.push(dedupeContour(loop));
     }
   }
-  return contours;
+
+  const entries = subpixelContoursCache.get(scalarField) ?? [];
+  entries.push({ width, height, isoLevel, outsideValue, contours });
+  subpixelContoursCache.set(scalarField, entries);
+  return contours.slice();
 }

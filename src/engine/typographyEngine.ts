@@ -1003,36 +1003,174 @@ export function detectTextRegionsInUnits(params: {
     const coreCharCount = coreCluster.reduce((s, c) => s + c.touchingSplits, 0);
     if (coreCharCount < 3) continue;
 
-    // Guard against hijacking horizontal row of identical non-text ornamental motifs (stars, leaves, diamonds)
+    // Guard against hijacking horizontal rows of identical/rotated/scaled ornamental motifs (stars, leaves, flowers, diamonds, hole arrays)
     const closedCore = coreCluster.filter(
-      (c) => c.unit.kind === 'closed_island' && c.unit.outerPts && c.unit.holePolys.length === 0,
+      (c) => c.unit.kind === 'closed_island' && c.unit.outerPts && c.touchingSplits === 1,
     );
-    if (
-      coreCluster.length >= 3 &&
-      closedCore.length === coreCluster.length
-    ) {
-      const s0 = computeGlyphRigidSig(coreCluster[0].unit.outerPts!, toolkit);
-      if (s0 && s0.circularity < 0.88) {
-        let allMatch = true;
-        for (let k = 1; k < coreCluster.length; k++) {
-          const sk = computeGlyphRigidSig(coreCluster[k].unit.outerPts!, toolkit);
-          if (!sk) {
-            allMatch = false;
-            break;
+    if (coreCluster.length >= 3 && closedCore.length === coreCluster.length) {
+      const sortedX = [...coreCluster].sort((a, b) => a.unit.minX - b.unit.minX);
+      const gaps: number[] = [];
+      for (let k = 1; k < sortedX.length; k++) {
+        gaps.push(sortedX[k].unit.minX - sortedX[k - 1].unit.maxX);
+      }
+      gaps.sort((a, b) => a - b);
+      const medGap = gaps.length > 0 ? gaps[Math.floor(gaps.length / 2)] : 0;
+      const medGapToWidth = medGap / Math.max(1e-3, medianW);
+
+      // Spaced solid circular hole arrays (e.g., 3+ filled disks with circularity >= 0.87 or chipped bore + large spacing) are never text
+      const sigsCore = coreCluster.map((c) => computeGlyphRigidSig(c.unit.outerPts!, toolkit));
+      const noHoleCount = coreCluster.filter((c) => c.unit.holePolys.length === 0).length;
+      const roundSolidCount = coreCluster.filter(
+        (_, idx) => sigsCore[idx] && sigsCore[idx]!.circularity >= 0.86,
+      ).length;
+      if (
+        noHoleCount === coreCluster.length &&
+        roundSolidCount >= Math.max(2, coreCluster.length - 1) &&
+        medGapToWidth >= 0.4
+      ) {
+        continue;
+      }
+
+      const holeCountsSorted = coreCluster
+        .map((c) => c.unit.holePolys.length)
+        .sort((a, b) => a - b);
+      const minHoles = holeCountsSorted[0];
+      const maxHoles = holeCountsSorted[holeCountsSorted.length - 1];
+      const medianHoleCount = holeCountsSorted[Math.floor(holeCountsSorted.length / 2)];
+      // Never mistake mixed 1-hole + 2-hole typography (e.g., O/B, 0/8, D/8) for an ornament row;
+      // only tolerate a missing-hole (0 vs 1) outlier inside wide-spaced uniform motifs.
+      const compatibleHoles =
+        minHoles === maxHoles || (maxHoles === 1 && medianHoleCount === 1 && medGapToWidth >= 0.56);
+      const s0 = sigsCore[0];
+      if (compatibleHoles && s0 && s0.circularity < 0.89) {
+        let allRigidMatch = medianHoleCount === 0 && s0.circularity < 0.88;
+        const unitNormSamples = coreCluster.map((c) => {
+          const pts = c.unit.outerPts!;
+          let mx = 0;
+          let my = 0;
+          for (const p of pts) {
+            mx += p.x;
+            my += p.y;
           }
-          const m = measureGlyphPairSimilarity(
-            s0,
-            coreCluster[0].unit.outerPts!,
-            sk,
-            coreCluster[k].unit.outerPts!,
-            true,
-          );
-          if (m.similarity < 0.91) {
-            allMatch = false;
-            break;
+          mx /= pts.length;
+          my /= pts.length;
+          const rad = Math.max(1e-3, Math.hypot(c.w, c.h) * 0.5);
+          const N_SAMPLES = 48;
+          const out: Point[] = [];
+          for (let i = 0; i < N_SAMPLES; i++) {
+            const p = pts[Math.floor((i * pts.length) / N_SAMPLES) % pts.length];
+            out.push({ x: (p.x - mx) / rad, y: (p.y - my) / rad });
+          }
+          return { samples: out, rad };
+        });
+
+        const base = unitNormSamples[0].samples;
+        const nS = base.length;
+        const radii = unitNormSamples.map((u) => u.rad);
+        const minMaxScaleRatio =
+          Math.min(...radii) / Math.max(1e-6, Math.max(...radii));
+        const rotAngles: number[] = [0];
+        let matchedCount = 1;
+
+        for (let k = 1; k < coreCluster.length; k++) {
+          const sk = sigsCore[k];
+          if (!sk) {
+            allRigidMatch = false;
+            continue;
+          }
+          if (allRigidMatch) {
+            const mRigid = measureGlyphPairSimilarity(
+              s0,
+              coreCluster[0].unit.outerPts!,
+              sk,
+              coreCluster[k].unit.outerPts!,
+              true,
+            );
+            if (mRigid.similarity < 0.91) allRigidMatch = false;
+          }
+
+          const cand = unitNormSamples[k].samples;
+          let bestErrSq = Infinity;
+          let bestDeg = 0;
+          for (const reflX of [1, -1]) {
+            for (const dir of [1, -1]) {
+              for (let shift = 0; shift < nS; shift += 2) {
+                let num = 0;
+                let den = 0;
+                for (let i = 0; i < nS; i++) {
+                  const pa = base[i];
+                  const pb0 = cand[dir === 1 ? (i + shift) % nS : (shift - i + nS) % nS];
+                  const bx = pb0.x * reflX;
+                  const by = pb0.y;
+                  num += pa.y * bx - pa.x * by;
+                  den += pa.x * bx + pa.y * by;
+                }
+                const theta = Math.atan2(num, den);
+                const ct = Math.cos(theta);
+                const st = Math.sin(theta);
+                let errSq = 0;
+                for (let i = 0; i < nS; i++) {
+                  const pa = base[i];
+                  const pb0 = cand[dir === 1 ? (i + shift) % nS : (shift - i + nS) % nS];
+                  const bx = pb0.x * reflX;
+                  const by = pb0.y;
+                  const rx = bx * ct - by * st;
+                  const ry = bx * st + by * ct;
+                  errSq += (rx - pa.x) * (rx - pa.x) + (ry - pa.y) * (ry - pa.y);
+                }
+                if (errSq < bestErrSq) {
+                  bestErrSq = errSq;
+                  bestDeg = Math.abs((theta * 180) / Math.PI);
+                }
+              }
+            }
+          }
+          const rmsNorm = Math.sqrt(bestErrSq / nS);
+          if (rmsNorm <= 0.165) {
+            matchedCount++;
+            rotAngles.push(bestDeg > 180 ? 360 - bestDeg : bestDeg);
           }
         }
-        if (allMatch) continue;
+
+        // Distinguish repeated orthogonal block glyphs (like repeated rectilinear 'C's) from star/flower/leaf motifs
+        const poly0 = toolkit.approxPolyDp(
+          coreCluster[0].unit.outerPts!,
+          true,
+          Math.max(1.0, 0.55 * preprocessed.upscaleFactor),
+        );
+        let orthoEdgeLen = 0;
+        let totalPolyLen = 0;
+        for (let ei = 0; ei < poly0.length; ei++) {
+          const pA = poly0[ei];
+          const pB = poly0[(ei + 1) % poly0.length];
+          const dx = Math.abs(pB.x - pA.x);
+          const dy = Math.abs(pB.y - pA.y);
+          const elen = Math.hypot(dx, dy);
+          totalPolyLen += elen;
+          if (elen > 1e-3) {
+            const ang = (Math.atan2(dy, dx) * 180) / Math.PI;
+            if (ang <= 6 || ang >= 84) orthoEdgeLen += elen;
+          }
+        }
+        const isPureRectilinearBlock = totalPolyLen > 1e-3 && orthoEdgeLen / totalPolyLen >= 0.92;
+
+        const maxRotSpread = Math.max(...rotAngles);
+        const isUnrotatedUniformRectBlock =
+          isPureRectilinearBlock && maxRotSpread < 14 && minMaxScaleRatio > 0.9;
+        const majorityMatch =
+          matchedCount === coreCluster.length ||
+          (coreCluster.length >= 4 &&
+            matchedCount >= Math.ceil(coreCluster.length * 0.72) &&
+            medGapToWidth >= 0.42);
+        const hasOrnamentCues =
+          medianHoleCount === 0
+            ? allRigidMatch ||
+              medGapToWidth >= 0.42 ||
+              maxRotSpread >= 14 ||
+              minMaxScaleRatio <= 0.9
+            : medGapToWidth >= 0.42 || maxRotSpread >= 14 || minMaxScaleRatio <= 0.9;
+
+        if (!isUnrotatedUniformRectBlock && (allRigidMatch || (majorityMatch && hasOrnamentCues))) continue;
       }
     }
 

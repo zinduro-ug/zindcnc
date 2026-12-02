@@ -7,9 +7,9 @@ import {
   detectHollowOutlinedStrokes,
   detectHorizontalTextRowIndices,
   fitCircleTaubin,
+  fitRobustCircleWithInliers,
   isMicroFeatureLoop,
   mergeParallelStrokePaths,
-  normalizeRepeatedShapes,
   pruneSkeletonSpurs,
   simplifySmallGlyphEps,
   snapMetricHoleDiameter,
@@ -27,8 +27,15 @@ import {
   resolveOutlinedTopologyBands,
 } from './typographyEngine';
 import {
+  buildTypographyPatternDiagnostics,
+  discoverPatternClusters,
+  reconstructCircleArrayPattern,
+  reconstructPatternRegion,
+} from './patternEngine';
+import {
   CncLayerName,
   CncPreprocessResult,
+  PatternGroupDiagnostic,
   Point,
   RegionalAnalysisSummary,
   RegionDiagnostic,
@@ -192,6 +199,7 @@ interface RegionCandidate {
   frameVoidRatio: number;
   textRowCluster: boolean;
   repeatedSimilarity: number;
+  periodicGrid?: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
   detectedText?: DetectedTextRegion;
 }
 
@@ -607,6 +615,16 @@ function computeRegionFeatures(
     cand.units.length > 0 &&
     cand.units.every((u) => {
       if (!u.outerPts || u.holePolys.length > 0) return false;
+      if (cand.units.length >= 2) {
+        const rf = fitRobustCircleWithInliers(u.outerPts);
+        return Boolean(
+          rf &&
+            rf.r >= 3 &&
+            rf.inlierRatio >= 0.55 &&
+            (rf.inlierMaxError <= Math.max(2.4, rf.r * 0.07) ||
+              rf.inlierRmsError <= Math.max(1.2, rf.r * 0.032)),
+        );
+      }
       const fit = fitCircleTaubin(u.outerPts);
       return Boolean(fit && fit.r >= 3 && fit.maxError <= Math.max(2.2, fit.r * 0.065));
     });
@@ -775,10 +793,23 @@ function classifyRegionCandidate(
       cand.units.length >= 1 &&
       cand.units.every((u) => {
         if (!u.outerPts || u.holePolys.length > 0 || u.outerPts.length < 8) return false;
+        if (cand.units.length >= 2) {
+          const rf = fitRobustCircleWithInliers(u.outerPts);
+          return Boolean(
+            rf &&
+              rf.r >= 3 &&
+              rf.inlierRatio >= 0.55 &&
+              (rf.inlierMaxError <= Math.max(2.4, rf.r * 0.07) ||
+                rf.inlierRmsError <= Math.max(1.2, rf.r * 0.032)),
+          );
+        }
         const f = fitCircleTaubin(u.outerPts);
         return Boolean(f && f.r >= 3 && f.maxError <= Math.max(2.2, f.r * 0.065));
       });
-    if (allUnitsFitCircles && features.circularity >= 0.8) {
+    if (
+      allUnitsFitCircles &&
+      (features.circularity >= 0.8 || cand.units.length >= 2)
+    ) {
       circleFitTight = true;
     } else if (cand.units.length <= 2) {
       const outer = cand.units[0].outerPts;
@@ -890,14 +921,14 @@ function classifyRegionCandidate(
   };
 }
 
-function attachRegionMetadata(
-  ent: PrimitiveGeometryEntity,
+function attachRegionMetadata<T extends PrimitiveGeometryEntity>(
+  ent: T,
   srcRef: SourceRegionRef,
   scaleMm: number,
   toolkit: RegionalSpecialistToolkit,
   confidenceOverride?: number,
-): PrimitiveGeometryEntity {
-  const enriched = toolkit.enrichPrimitiveEntityMetadata(ent, scaleMm);
+): T {
+  const enriched = toolkit.enrichPrimitiveEntityMetadata(ent, scaleMm) as T;
   const baseSrc = enriched.sourceRegion ?? srcRef;
   return {
     ...enriched,
@@ -923,6 +954,8 @@ export function analyzeAndReconstructRegions(params: {
   snapHoleDiameters: boolean;
   hollowStrokeDetection: boolean;
   forceRegionalMerge?: boolean;
+  enablePatternEngine?: boolean;
+  disabledPatternGroupIds?: string[];
   toolkit: RegionalSpecialistToolkit;
 }): {
   summary: RegionalAnalysisSummary;
@@ -940,8 +973,11 @@ export function analyzeAndReconstructRegions(params: {
     snapHoleDiameters,
     hollowStrokeDetection,
     forceRegionalMerge = false,
+    enablePatternEngine = true,
+    disabledPatternGroupIds = [],
     toolkit,
   } = params;
+  const disabledGroupSet = new Set(disabledPatternGroupIds);
 
   // 1. Extract ordered containment loops across the full canvas in global pixel coordinates
   const loopsOut = toolkit.extractOrderedContainmentLoops(preprocessed, minAreaPx2, geomScaleMm);
@@ -1231,9 +1267,22 @@ export function analyzeAndReconstructRegions(params: {
     }
   }
 
-  const activeSolidOuterPolys = solidOuterPolys.filter((sp) => {
+  const solidOuterBoxes = solidOuterPolys.map((sp) => ({
+    pts: sp,
+    ...computePolygonBounds(sp),
+  }));
+  const activeSolidBoxes = solidOuterBoxes.filter((sb) => {
     for (const samplePt of promotedOpenPolys) {
-      if (toolkit.pointInPolygon(samplePt[Math.floor(samplePt.length / 2)], sp)) return false;
+      const pt = samplePt[Math.floor(samplePt.length / 2)];
+      if (
+        pt.x >= sb.minX &&
+        pt.x <= sb.maxX &&
+        pt.y >= sb.minY &&
+        pt.y <= sb.maxY &&
+        toolkit.pointInPolygon(pt, sb.pts)
+      ) {
+        return false;
+      }
     }
     return true;
   });
@@ -1265,14 +1314,35 @@ export function analyzeAndReconstructRegions(params: {
     let onFrameBorderCount = 0;
     for (const pi of probeIndices) {
       const pt = refined[Math.min(refined.length - 1, Math.max(0, pi))];
-      if (activeSolidOuterPolys.some((sp) => toolkit.pointInPolygon(pt, sp))) {
+      if (
+        activeSolidBoxes.some(
+          (sb) =>
+            pt.x >= sb.minX &&
+            pt.x <= sb.maxX &&
+            pt.y >= sb.minY &&
+            pt.y <= sb.maxY &&
+            toolkit.pointInPolygon(pt, sb.pts),
+        )
+      ) {
         insideSolidCount++;
       } else {
         for (const fIdx of enclosingFrameRootSet) {
           const cIdx = childrenOf[fIdx][0];
+          const outerL = loops[fIdx];
+          const innerL = loops[cIdx];
           if (
-            toolkit.pointInPolygon(pt, loops[fIdx].pts) &&
-            !toolkit.pointInPolygon(pt, loops[cIdx].pts)
+            pt.x >= outerL.minX &&
+            pt.x <= outerL.maxX &&
+            pt.y >= outerL.minY &&
+            pt.y <= outerL.maxY &&
+            toolkit.pointInPolygon(pt, outerL.pts) &&
+            !(
+              pt.x >= innerL.minX &&
+              pt.x <= innerL.maxX &&
+              pt.y >= innerL.minY &&
+              pt.y <= innerL.maxY &&
+              toolkit.pointInPolygon(pt, innerL.pts)
+            )
           ) {
             onFrameBorderCount++;
             break;
@@ -1391,12 +1461,35 @@ export function analyzeAndReconstructRegions(params: {
     if (sig) sigMap.set(u.unitId, sig);
   }
 
+  const robustCircleRadMap = new Map<number, number>();
+  const chippedCircleCandidateIds = new Set<number>();
   const isPlainCircleUnit = (u: CandidateUnit, sig: RigidShapeSignature | undefined): boolean => {
     if (!u.outerPts || u.holePolys.length > 0 || !sig) return false;
-    if (sig.circularity >= 0.9) return true;
+    if (sig.circularity >= 0.9) {
+      const f = fitCircleTaubin(u.outerPts);
+      if (f) robustCircleRadMap.set(u.unitId, f.r);
+      return true;
+    }
     if (sig.circularity >= 0.8) {
       const fit = fitCircleTaubin(u.outerPts);
-      if (fit && fit.r >= 3 && fit.maxError <= Math.max(2.2, fit.r * 0.065)) return true;
+      if (fit && fit.r >= 3 && fit.maxError <= Math.max(2.2, fit.r * 0.065)) {
+        robustCircleRadMap.set(u.unitId, fit.r);
+        return true;
+      }
+    }
+    if (sig.circularity >= 0.42 && u.outerPts.length >= 12) {
+      const rf = fitRobustCircleWithInliers(u.outerPts);
+      if (
+        rf &&
+        rf.r >= 4 &&
+        rf.inlierRatio >= 0.55 &&
+        (rf.inlierMaxError <= Math.max(2.4, rf.r * 0.07) ||
+          rf.inlierRmsError <= Math.max(1.2, rf.r * 0.032))
+      ) {
+        robustCircleRadMap.set(u.unitId, rf.r);
+        chippedCircleCandidateIds.add(u.unitId);
+        return true;
+      }
     }
     return false;
   };
@@ -1434,9 +1527,44 @@ export function analyzeAndReconstructRegions(params: {
   }
 
   // 3c. Repeated Motif clustering on remaining non-frame, non-text closed_island units
-  const remainingClosed = units.filter(
-    (u) => !assignedUnitIds.has(u.unitId) && u.kind === 'closed_island' && u.outerPts,
-  );
+  if (enablePatternEngine && !globalHollowInfo.isHollowOutlined) {
+    const unitById = new Map<number, CandidateUnit>(units.map((u) => [u.unitId, u]));
+    const multiClusters = discoverPatternClusters({
+      units,
+      consumedUnitIds: assignedUnitIds,
+      preprocessed,
+      scaleMm,
+      toolkit,
+    });
+    for (const mc of multiClusters) {
+      const grpUnits: CandidateUnit[] = [];
+      for (const uid of mc.unitIds) {
+        const u = unitById.get(uid);
+        if (u && !assignedUnitIds.has(u.unitId)) grpUnits.push(u);
+      }
+      if (grpUnits.length < 3) continue;
+      for (const m of grpUnits) assignedUnitIds.add(m.unitId);
+      candidates.push({
+        regionId: regionSeq++,
+        units: grpUnits,
+        minX: Math.min(...grpUnits.map((g) => g.minX)),
+        maxX: Math.max(...grpUnits.map((g) => g.maxX)),
+        minY: Math.min(...grpUnits.map((g) => g.minY)),
+        maxY: Math.max(...grpUnits.map((g) => g.maxY)),
+        isEnclosingFrame: false,
+        frameVoidRatio: 0,
+        textRowCluster: false,
+        repeatedSimilarity: mc.similarity,
+        periodicGrid: mc.periodicGrid,
+      });
+    }
+  }
+
+  const remainingClosed = globalHollowInfo.isHollowOutlined
+    ? []
+    : units.filter(
+        (u) => !assignedUnitIds.has(u.unitId) && u.kind === 'closed_island' && u.outerPts,
+      );
 
   for (let i = 0; i < remainingClosed.length; i++) {
     const uA = remainingClosed[i];
@@ -1454,6 +1582,9 @@ export function analyzeAndReconstructRegions(params: {
       if (uA.holePolys.length !== uB.holePolys.length) continue;
       const sigB = sigMap.get(uB.unitId);
       if (!sigB) continue;
+      const sRatio = sigB.charRad / Math.max(1e-3, sigA.charRad);
+      if (sRatio < 0.7 || sRatio > 1.43) continue;
+      if (Math.abs(sigA.circularity - sigB.circularity) > 0.2) continue;
       const match = measureRigidMotifPairSimilarity(sigA, uA.outerPts!, sigB, uB.outerPts!);
       if (match.similarity >= 0.84) {
         cluster.push(uB);
@@ -1478,7 +1609,7 @@ export function analyzeAndReconstructRegions(params: {
     }
   }
 
-  // 3d. Remaining units -> group tightly proximate plain circles into bolt-ring cluster if >= 2 equal circles,
+  // 3d. Remaining units -> group plain circles sharing ~equal fitted radius into a circular bore pattern region,
   // otherwise keep distinct separated shapes as individual regions
   const leftoverUnits = units.filter((u) => !assignedUnitIds.has(u.unitId));
   const plainCircleUnits = leftoverUnits.filter((u) => {
@@ -1487,21 +1618,20 @@ export function analyzeAndReconstructRegions(params: {
   });
 
   if (plainCircleUnits.length >= 2) {
-    // Group plain circles that share ~equal radius (within 18%) into a circular bore pattern region
     const usedCirc = new Set<number>();
     for (let i = 0; i < plainCircleUnits.length; i++) {
       const uA = plainCircleUnits[i];
       if (usedCirc.has(uA.unitId)) continue;
-      const sA = sigMap.get(uA.unitId)!;
+      const rA = robustCircleRadMap.get(uA.unitId) ?? sigMap.get(uA.unitId)!.charRad;
       const grp = [uA];
       for (let j = i + 1; j < plainCircleUnits.length; j++) {
         const uB = plainCircleUnits[j];
         if (usedCirc.has(uB.unitId)) continue;
-        const sB = sigMap.get(uB.unitId)!;
-        const rRatio = Math.min(sA.charRad, sB.charRad) / Math.max(1e-4, Math.max(sA.charRad, sB.charRad));
-        if (rRatio >= 0.82) grp.push(uB);
+        const rB = robustCircleRadMap.get(uB.unitId) ?? sigMap.get(uB.unitId)!.charRad;
+        const rRatio = Math.min(rA, rB) / Math.max(1e-4, Math.max(rA, rB));
+        if (rRatio >= 0.8) grp.push(uB);
       }
-      if (grp.length >= 2) {
+      if (grp.length >= 2 && grp.some((g) => !chippedCircleCandidateIds.has(g.unitId))) {
         for (const g of grp) {
           usedCirc.add(g.unitId);
           assignedUnitIds.add(g.unitId);
@@ -1595,9 +1725,20 @@ export function analyzeAndReconstructRegions(params: {
     !distinctTypesSet.has('repeated_motif') &&
     !distinctTypesSet.has('centerline_stroke');
 
+  const hasStandalonePatternOrCircleArray =
+    enablePatternEngine &&
+    !(globalPrior === 'cad_centerline' && !hasNonMechanicalSemantic) &&
+    !distinctTypesSet.has('frame_border') &&
+    !distinctTypesSet.has('centerline_stroke') &&
+    (distinctTypesSet.has('repeated_motif') ||
+      classifiedRegions.some(
+        (r) => r.cls.regionType === 'circular_arc' && r.cand.units.length >= 3,
+      ));
+
   const shouldRunMixedPipeline =
     forceRegionalMerge ||
     (distinctTypesSet.has('typography') && !isCohesiveHollowLogo) ||
+    (hasStandalonePatternOrCircleArray && !isCohesiveHollowLogo) ||
     (classifiedRegions.length >= 2 &&
       (distinctSpecialists.size >= 2 || distinctTypesSet.size >= 2) &&
       !(globalPrior === 'cad_centerline' && !hasNonMechanicalSemantic) &&
@@ -1648,8 +1789,10 @@ export function analyzeAndReconstructRegions(params: {
   const closedCutContours: ContourEntity[] = [];
   const regionDiags: RegionDiagnostic[] = [];
   const typographyRegionDiags: TextRegionDiagnostic[] = [];
+  const patternGroupDiags: PatternGroupDiagnostic[] = [];
   let hollowTextDetected = false;
   let seq = 1;
+  let patSeq = 0;
 
   const nextId = (prefix: string) => `${prefix}-${seq++}`;
 
@@ -1765,44 +1908,78 @@ export function analyzeAndReconstructRegions(params: {
     };
 
     if (cls.specialist === 'CircleArcEngine') {
-      for (const u of cand.units) {
-        const loopsInUnit = u.allLoops ?? (u.outerPts ? [{ pts: u.outerPts, area: u.outerArea ?? 0, isOuter: true, parentLocalIdx: -1, isTextRow: false, minX: u.minX, maxX: u.maxX, minY: u.minY, maxY: u.maxY }] : []);
-        for (const lp of loopsInUnit) {
-          const layer: CncLayerName = lp.isOuter ? 'outer_perimeter' : 'inner_pockets';
-          const fit = fitCircleTaubin(lp.pts);
-          if (fit && fit.r >= 3 && fit.maxError <= Math.max(2.2, fit.r * 0.055)) {
-            let rMm = fit.r * scaleMm;
-            let snappedFromMm: number | undefined;
-            if (snapHoleDiameters && !lp.isOuter) {
-              const snapped = snapMetricHoleDiameter(rMm, 0.15);
-              if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
-              rMm = snapped.radiusMm;
-            }
-            const conf = toolkit.circleFitConfidence(fit);
-            const cEnt = createCircleEntity(
-              nextId(`r${cand.regionId}-cir`),
-              {
-                cx: fit.cx * scaleMm,
-                cy: fit.cy * scaleMm,
-                r: rMm,
-                layer,
-              },
-              {
-                confidence: conf,
-                ...(snappedFromMm
-                  ? {
-                      manufacturing: {
-                        layer,
-                        operationType: 'cut_inner',
-                        kerfSide: 'inside',
-                        diameterSnappedFromMm: snappedFromMm,
-                      },
-                    }
-                  : {}),
-              },
-            );
-            recordPrim(cEnt, conf);
-          } else {
+      const canRunCircleArrayPattern =
+        enablePatternEngine &&
+        cand.units.length >= 3 &&
+        cand.units.every((u) => isPlainCircleUnit(u, sigMap.get(u.unitId)));
+
+      if (canRunCircleArrayPattern) {
+        const groupId = `pat-grp-${++patSeq}`;
+        const label = `Pattern Group ${patSeq} (Circle Array)`;
+        const disabledByUser = disabledGroupSet.has(groupId);
+        const arrRes = reconstructCircleArrayPattern({
+          groupId,
+          label,
+          regionId: cand.regionId,
+          units: cand.units,
+          preprocessed,
+          scaleMm,
+          snapHoleDiameters,
+          disabledByUser,
+          toolkit,
+        });
+        for (const cEnt of arrRes.entities) {
+          recordPrim(cEnt, cEnt.confidence);
+        }
+        patternGroupDiags.push(arrRes.diagnostic);
+      } else {
+        for (const u of cand.units) {
+          const loopsInUnit = u.allLoops ?? (u.outerPts ? [{ pts: u.outerPts, area: u.outerArea ?? 0, isOuter: true, parentLocalIdx: -1, isTextRow: false, minX: u.minX, maxX: u.maxX, minY: u.minY, maxY: u.maxY }] : []);
+          for (const lp of loopsInUnit) {
+            const layer: CncLayerName = lp.isOuter ? 'outer_perimeter' : 'inner_pockets';
+            const robustFit =
+              cand.units.length >= 2 ? fitRobustCircleWithInliers(lp.pts) : null;
+            const fit = robustFit ?? fitCircleTaubin(lp.pts);
+            const fitTight = robustFit
+              ? robustFit.r >= 3 &&
+                robustFit.inlierRatio >= 0.55 &&
+                (robustFit.inlierMaxError <= Math.max(2.4, robustFit.r * 0.07) ||
+                  robustFit.inlierRmsError <= Math.max(1.2, robustFit.r * 0.032))
+              : Boolean(fit && fit.r >= 3 && fit.maxError <= Math.max(2.2, fit.r * 0.055));
+
+            if (fit && fitTight) {
+              let rMm = fit.r * scaleMm;
+              let snappedFromMm: number | undefined;
+              if (snapHoleDiameters && !lp.isOuter) {
+                const snapped = snapMetricHoleDiameter(rMm, 0.15);
+                if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
+                rMm = snapped.radiusMm;
+              }
+              const conf = toolkit.circleFitConfidence(fit);
+              const cEnt = createCircleEntity(
+                nextId(`r${cand.regionId}-cir`),
+                {
+                  cx: fit.cx * scaleMm,
+                  cy: fit.cy * scaleMm,
+                  r: rMm,
+                  layer,
+                },
+                {
+                  confidence: conf,
+                  ...(snappedFromMm
+                    ? {
+                        manufacturing: {
+                          layer,
+                          operationType: 'cut_inner',
+                          kerfSide: 'inside',
+                          diameterSnappedFromMm: snappedFromMm,
+                        },
+                      }
+                    : {}),
+                },
+              );
+              recordPrim(cEnt, conf);
+            } else {
             const built = toolkit.buildPathWithArcs(
               lp.pts,
               true,
@@ -1827,6 +2004,7 @@ export function analyzeAndReconstructRegions(params: {
               confidence: 0.9,
             });
             if (cnt) recordPrim(cnt, 0.9);
+            }
           }
         }
       }
@@ -1894,10 +2072,14 @@ export function analyzeAndReconstructRegions(params: {
           const sArea = toolkit.polygonArea(smoothPoly);
           const sPerim = toolkit.perimeter(smoothPoly, true);
           const circ = sPerim > 0 ? (4 * Math.PI * sArea) / (sPerim * sPerim) : 0;
-          const sharp = toolkit.findSharpCorners(lp.pts, 35, true);
-          if (circ > 0.91 && sharp.length === 0) {
+          if (circ > 0.87) {
             const fit = fitCircleTaubin(lp.pts);
-            if (fit && fit.r >= 4 && fit.maxError <= Math.max(1.4, fit.r * 0.03)) {
+            if (
+              fit &&
+              fit.r >= 4 &&
+              fit.maxError <= Math.max(2.0, fit.r * 0.055) &&
+              fit.rmsError <= Math.max(0.95, fit.r * 0.025)
+            ) {
               let rMm = fit.r * scaleMm;
               if (snapHoleDiameters && !lp.isOuter) {
                 rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
@@ -2065,176 +2247,56 @@ export function analyzeAndReconstructRegions(params: {
       mergedRelationships.push(...typoRes.relationships);
       entityConfidences.push(typoRes.averageConfidence);
       typographyRegionDiags.push(typoRes.diagnostic);
+      if (enablePatternEngine) {
+        const typoPatGroupId = `pat-grp-${++patSeq}`;
+        const typoPatDiag = buildTypographyPatternDiagnostics({
+          groupId: typoPatGroupId,
+          label: `Pattern Group ${patSeq} (Repeated Glyphs)`,
+          regionId: cand.regionId,
+          entities: typoRes.entities,
+          disabledByUser: disabledGroupSet.has(typoPatGroupId),
+        });
+        if (typoPatDiag) patternGroupDiags.push(typoPatDiag);
+      }
     } else if (cls.specialist === 'PatternEngine') {
-      // Cluster identical motifs -> normalize canonical prototype + emit InstanceEntity transforms & relationships
-      const outerPolys = cand.units.map((u) => u.outerPts!).filter(Boolean);
-      const normRes = normalizeRepeatedShapes(outerPolys, {
-        upscaleFactor: preprocessed.upscaleFactor,
-      });
-      const protoPts = normRes.polys[0] ?? outerPolys[0];
-      const protoSig = computeRigidSignature(protoPts, toolkit);
-      const repeatedGroupId = `motif-grp-${cand.regionId}`;
-
-      // Reconstruct prototype contour cleanly using hybrid/CAD fitter depending on straightness
-      const protoUseOrganic = features.lineCurveRatio < 0.62;
-      const protoSegs = protoUseOrganic
-        ? toolkit.fitOrganicClosedLoop(
-            protoPts,
-            scaleMm,
-            preprocessed.upscaleFactor,
-            decimals,
-            angleSnap,
-            'ccw',
-            geomScaleMm,
-          ).segments
-        : (() => {
-            const built = toolkit.buildPathWithArcs(
-              protoPts,
-              true,
-              scaleMm,
-              epsCad,
-              preprocessed.upscaleFactor,
-              decimals,
-              angleSnap,
-              'ccw',
-              false,
-              geomScaleMm,
-            );
-            return built.segments.length > 0
-              ? built.segments
-              : toolkit.pointsToContourSegments(built.polyPoints ?? protoPts, scaleMm, true);
-          })();
-
-      const protoId = nextId(`r${cand.regionId}-motif-proto`);
-      const protoBase = toolkit.buildCanonicalContourEntity({
-        id: protoId,
-        segments: protoSegs,
-        closed: true,
-        layer: 'outer_perimeter',
-        winding: 'ccw',
-        confidence: 0.94,
+      const groupId = `pat-grp-${++patSeq}`;
+      const label = `Pattern Group ${patSeq} (Repeated Motif)`;
+      const disabledByUser = disabledGroupSet.has(groupId);
+      const patOut = reconstructPatternRegion({
+        groupId,
+        label,
+        regionId: cand.regionId,
+        units: cand.units,
+        periodicGrid: cand.periodicGrid ?? null,
+        preprocessed,
+        scaleMm,
+        geomScaleMm,
+        decimals,
+        angleSnap,
+        snapHoleDiameters,
+        disabledByUser,
+        toolkit,
       });
 
-      if (protoBase) {
-        const protoEnt: ContourEntity = {
-          ...(attachRegionMetadata(protoBase, srcRef, scaleMm, toolkit, 0.94) as ContourEntity),
-          parentId: '__proto__',
-          semantic: {
-            role: 'motif_master',
-            repeatedGroupId,
-            winding: 'ccw',
-          },
-        };
-        regionNonPrims.push(protoEnt);
-        entityConfidences.push(0.94);
-
-        const instIds: string[] = [];
-        for (let ui = 0; ui < cand.units.length; ui++) {
-          const u = cand.units[ui];
-          const uPts = normRes.polys[ui] ?? u.outerPts!;
-          const uSig = computeRigidSignature(uPts, toolkit);
-          let matrix: Matrix2D = [1, 0, 0, 1, 0, 0];
-          if (ui > 0 && protoSig && uSig) {
-            const m = measureRigidMotifPairSimilarity(protoSig, protoPts, uSig, uPts);
-            const cosT = Math.cos(m.bestThetaRad);
-            const sinT = Math.sin(m.bestThetaRad);
-            const cx0 = protoSig.cx * scaleMm;
-            const cy0 = protoSig.cy * scaleMm;
-            const cx1 = uSig.cx * scaleMm;
-            const cy1 = uSig.cy * scaleMm;
-            // Rotate around proto centroid, then translate to instance centroid:
-            // x' = cos*x - sin*y + (cx1 - cos*cx0 + sin*cy0)
-            // y' = sin*x + cos*y + (cy1 - sin*cx0 - cos*cy0)
-            matrix = [
-              cosT,
-              sinT,
-              -sinT,
-              cosT,
-              cx1 - (cosT * cx0 - sinT * cy0),
-              cy1 - (sinT * cx0 + cosT * cy0),
-            ];
-          } else if (ui > 0 && protoSig && uSig) {
-            matrix = translationMatrix(
-              (uSig.cx - protoSig.cx) * scaleMm,
-              (uSig.cy - protoSig.cy) * scaleMm,
-            );
-          }
-
-          const instId = nextId(`r${cand.regionId}-motif-inst`);
-          instIds.push(instId);
-          regionNonPrims.push({
-            id: instId,
-            kind: 'instance',
-            layer: 'outer_perimeter',
-            sourceId: protoId,
-            transform: matrix,
-            confidence: Number(Math.max(0.84, cand.repeatedSimilarity).toFixed(3)),
+      for (const ent of patOut.entities) {
+        if (ent.kind === 'group' || ent.kind === 'instance' || ent.parentId) {
+          const taggedEnt: GeometryEntity = {
+            ...ent,
             sourceRegion: {
-              xPx: Math.round(u.minX),
-              yPx: Math.round(u.minY),
-              wPx: Math.max(1, Math.round(u.maxX - u.minX)),
-              hPx: Math.max(1, Math.round(u.maxY - u.minY)),
-              regionId: cand.regionId,
-              regionType: cls.regionType,
-              specialist: cls.specialist,
+              ...(ent.sourceRegion ?? srcRef),
+              regionId: srcRef.regionId,
+              regionType: srcRef.regionType,
+              specialist: srcRef.specialist,
             },
-            semantic: {
-              role: 'motif_instance',
-              repeatedGroupId,
-            },
-            manufacturing: {
-              layer: 'outer_perimeter',
-              operationType: 'cut_outer',
-              kerfSide: 'outside',
-            },
-          });
-
-          mergedRelationships.push({
-            id: `rel-inst-${instId}`,
-            type: 'instance_of',
-            sourceId: instId,
-            targetId: protoId,
-          });
-
-          // Preserve any inner holes inside each motif instance directly in global mm coords
-          for (const hole of u.holePolys) {
-            const hBuilt = toolkit.buildPathWithArcs(
-              hole.pts,
-              true,
-              scaleMm,
-              epsCad,
-              preprocessed.upscaleFactor,
-              decimals,
-              angleSnap,
-              'cw',
-              protoUseOrganic,
-              geomScaleMm,
-            );
-            const hCnt = toolkit.buildCanonicalContourEntity({
-              id: nextId(`r${cand.regionId}-mh`),
-              segments:
-                hBuilt.segments.length > 0
-                  ? hBuilt.segments
-                  : toolkit.pointsToContourSegments(hBuilt.polyPoints ?? hole.pts, scaleMm, true),
-              closed: true,
-              layer: 'inner_pockets',
-              winding: 'cw',
-              confidence: 0.9,
-            });
-            if (hCnt) recordPrim(hCnt, 0.9);
-          }
-        }
-
-        for (let k = 1; k < instIds.length; k++) {
-          mergedRelationships.push({
-            id: `rel-rep-${instIds[0]}-${instIds[k]}`,
-            type: 'repeated',
-            sourceId: instIds[0],
-            targetId: instIds[k],
-            metadata: { groupId: repeatedGroupId },
-          });
+          };
+          regionNonPrims.push(taggedEnt);
+          if (taggedEnt.confidence !== undefined) entityConfidences.push(taggedEnt.confidence);
+        } else {
+          recordPrim(ent, ent.confidence);
         }
       }
+      mergedRelationships.push(...patOut.relationships);
+      patternGroupDiags.push(patOut.pattern.diagnostic);
     }
 
     mergedPrimitives.push(...regionPrims);
@@ -2285,23 +2347,41 @@ export function analyzeAndReconstructRegions(params: {
     });
   }
 
-  // Deduplicate any coincident closed contours across region boundaries (using actual entity bounds, never region bbox)
+  // Deduplicate any coincident closed contours across region boundaries (using actual entity bounds + spatial hash buckets)
   const dedupedPrimitives: PrimitiveGeometryEntity[] = [];
-  const seenClosedKeys: Array<{ cx: number; cy: number; w: number; h: number; layer: CncLayerName }> = [];
+  const seenClosedBuckets = new Map<
+    string,
+    Array<{ cx: number; cy: number; w: number; h: number; layer: CncLayerName }>
+  >();
   for (const ent of mergedPrimitives) {
     if (ent.kind === 'contour' || ent.kind === 'circle') {
       const b = computePrimitiveBoundsMm(ent);
       const w = b.maxX - b.minX;
       const h = b.maxY - b.minY;
-      const dup = seenClosedKeys.some(
-        (k) =>
-          k.layer === ent.layer &&
-          Math.hypot(k.cx - b.cx, k.cy - b.cy) <= 0.12 &&
-          Math.abs(k.w - w) <= 0.15 &&
-          Math.abs(k.h - h) <= 0.15,
-      );
+      const bx = Math.round(b.cx * 2);
+      const by = Math.round(b.cy * 2);
+      let dup = false;
+      for (let dy = -1; dy <= 1 && !dup; dy++) {
+        for (let dx = -1; dx <= 1 && !dup; dx++) {
+          const list = seenClosedBuckets.get(`${ent.layer}:${bx + dx}:${by + dy}`);
+          if (!list) continue;
+          for (const k of list) {
+            if (
+              Math.hypot(k.cx - b.cx, k.cy - b.cy) <= 0.12 &&
+              Math.abs(k.w - w) <= 0.15 &&
+              Math.abs(k.h - h) <= 0.15
+            ) {
+              dup = true;
+              break;
+            }
+          }
+        }
+      }
       if (dup) continue;
-      seenClosedKeys.push({ cx: b.cx, cy: b.cy, w, h, layer: ent.layer });
+      const key = `${ent.layer}:${bx}:${by}`;
+      const bucket = seenClosedBuckets.get(key) ?? [];
+      bucket.push({ cx: b.cx, cy: b.cy, w, h, layer: ent.layer });
+      seenClosedBuckets.set(key, bucket);
     }
     dedupedPrimitives.push(ent);
   }
@@ -2324,6 +2404,7 @@ export function analyzeAndReconstructRegions(params: {
     regions: regionDiags,
     summaryLines: regionDiags.map((d) => d.formattedSummary),
     ...(typographyRegionDiags.length > 0 ? { typographyRegions: typographyRegionDiags } : {}),
+    ...(patternGroupDiags.length > 0 ? { patternGroups: patternGroupDiags } : {}),
   };
 
   return {

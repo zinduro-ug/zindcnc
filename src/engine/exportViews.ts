@@ -59,37 +59,61 @@ export function filterVectorDocumentLayers(
   keepLayerIds: string[],
 ): VectorDocument {
   const keepSet = new Set(keepLayerIds);
-  const keptEntities: GeometryEntity[] = [];
-  const referencedProtoIds = new Set<string>();
-  const referencedGroupChildIds = new Set<string>();
+  const byId = new Map<string, GeometryEntity>(doc.entities.map((e) => [e.id, e]));
+  const hasMatchCache = new Map<string, boolean>();
+
+  const hasLayerInSubtree = (id: string, depth = 0): boolean => {
+    if (depth > 20) return false;
+    const cached = hasMatchCache.get(id);
+    if (cached !== undefined) return cached;
+    const target = byId.get(id);
+    if (!target) {
+      hasMatchCache.set(id, false);
+      return false;
+    }
+    let matched = false;
+    if (target.kind === 'instance') {
+      matched = keepSet.has(target.layer) || hasLayerInSubtree(target.sourceId, depth + 1);
+    } else if (target.kind === 'group') {
+      matched = target.childIds.some((cid) => hasLayerInSubtree(cid, depth + 1));
+    } else {
+      matched = keepSet.has(target.layer);
+    }
+    hasMatchCache.set(id, matched);
+    return matched;
+  };
+
+  const keptMap = new Map<string, GeometryEntity>();
+  const collectDependencyTree = (id: string, depth = 0): void => {
+    if (depth > 20 || keptMap.has(id)) return;
+    const target = byId.get(id);
+    if (!target) return;
+    if (!hasLayerInSubtree(id, depth)) return;
+
+    if (target.kind === 'instance') {
+      keptMap.set(id, target);
+      collectDependencyTree(target.sourceId, depth + 1);
+    } else if (target.kind === 'group') {
+      const matchingChildren = target.childIds.filter((cid) => hasLayerInSubtree(cid, depth + 1));
+      keptMap.set(id, { ...target, childIds: matchingChildren });
+      for (const cid of matchingChildren) {
+        collectDependencyTree(cid, depth + 1);
+      }
+    } else if (keepSet.has(target.layer)) {
+      keptMap.set(id, target);
+    }
+  };
 
   for (const ent of doc.entities) {
     if (ent.parentId === '__proto__') continue;
-    if (ent.kind === 'instance') {
-      if (keepSet.has(ent.layer)) {
-        keptEntities.push(ent);
-        referencedProtoIds.add(ent.sourceId);
-      }
-    } else if (ent.kind === 'group') {
-      if (keepSet.has(ent.layer)) {
-        keptEntities.push(ent);
-        for (const cid of ent.childIds) referencedGroupChildIds.add(cid);
-      }
-    } else if (keepSet.has(ent.layer)) {
-      keptEntities.push(ent);
+    if (!ent.parentId && hasLayerInSubtree(ent.id, 0)) {
+      collectDependencyTree(ent.id, 0);
     }
   }
 
-  for (const ent of doc.entities) {
-    if (ent.parentId === '__proto__' && referencedProtoIds.has(ent.id)) {
-      keptEntities.push(ent);
-    } else if (
-      referencedGroupChildIds.has(ent.id) &&
-      !keptEntities.some((k) => k.id === ent.id)
-    ) {
-      keptEntities.push(ent);
-    }
-  }
+  const keptEntities = doc.entities
+    .filter((ent) => keptMap.has(ent.id))
+    .map((ent) => keptMap.get(ent.id)!);
 
   return buildVectorDocument({
     widthMm: doc.widthMm,

@@ -3241,7 +3241,7 @@ function fitOrganicClosedLoop(
   let startPt: Point;
   const ops: FittedCurveOp[] = [];
 
-  if (corners.length === 0) {
+  if (corners.length <= 1) {
     // Smooth closed loop (e.g. smooth oval/petal): split into 2 antipodal spans with collinear G1 tangents
     const smoothedLoop = smoothOpenSpanPreservingEndpoints(ordered, 2);
     const half = Math.floor(n / 2);
@@ -3874,7 +3874,14 @@ function vectorizeSingleColorContours(
   filteredNoiseCount: number;
 } {
   let filteredNoiseCount = 0;
-  const validLoops: Array<{ pts: Point[]; area: number }> = [];
+  const validLoops: Array<{
+    pts: Point[];
+    area: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }> = [];
 
   for (const pts of rawContours) {
     const perim = perimeter(pts, true);
@@ -3883,7 +3890,17 @@ function vectorizeSingleColorContours(
       filteredNoiseCount++;
       continue;
     }
-    validLoops.push({ pts, area });
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    validLoops.push({ pts, area, minX, maxX, minY, maxY });
   }
 
   if (validLoops.length === 0) {
@@ -3903,7 +3920,11 @@ function vectorizeSingleColorContours(
     let enc = 0;
     for (let j = 0; j < numLoops; j++) {
       if (i === j || validLoops[j].area <= validLoops[i].area) continue;
-      if (pointInPolygon(probe, validLoops[j].pts)) {
+      const outer = validLoops[j];
+      if (probe.x < outer.minX || probe.x > outer.maxX || probe.y < outer.minY || probe.y > outer.maxY) {
+        continue;
+      }
+      if (pointInPolygon(probe, outer.pts)) {
         enc++;
         hasChildHole[j] = 1;
       }
@@ -4266,6 +4287,8 @@ export function vectorizeCncRaster(
         snapHoleDiameters,
         hollowStrokeDetection,
         forceRegionalMerge: options.forceRegionalMerge,
+        enablePatternEngine: options.enablePatternEngine ?? true,
+        disabledPatternGroupIds: options.disabledPatternGroupIds ?? [],
         toolkit: {
           extractOrderedContainmentLoops,
           extractSkeletonChains,
@@ -4531,12 +4554,28 @@ export function vectorizeCncRaster(
 
       openChains = mergeParallelStrokePaths(openChains, lineArtInfo.estimatedStrokeWidthPx, false);
       closedLoops.sort((a, b) => b.area - a.area);
+      const closedLoopBoxes = closedLoops.map((l) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const p of l.points) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        return { minX, maxX, minY, maxY };
+      });
       const loopDepths = new Int32Array(closedLoops.length);
       for (let i = 0; i < closedLoops.length; i++) {
         const probe = closedLoops[i].points[0];
         let d = 0;
         for (let j = 0; j < i; j++) {
-          if (pointInPolygon(probe, closedLoops[j].points)) d++;
+          const b = closedLoopBoxes[j];
+          if (probe.x >= b.minX && probe.x <= b.maxX && probe.y >= b.minY && probe.y <= b.maxY) {
+            if (pointInPolygon(probe, closedLoops[j].points)) d++;
+          }
         }
         loopDepths[i] = d;
       }
@@ -4684,12 +4723,28 @@ export function vectorizeCncRaster(
 
       // Topological nesting depth to separate outer_perimeter (even depth) vs inner_pockets (odd depth)
       closedLoops.sort((a, b) => b.area - a.area);
+      const closedLoopBoxes = closedLoops.map((l) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const p of l.points) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        return { minX, maxX, minY, maxY };
+      });
       const loopDepths = new Int32Array(closedLoops.length);
       for (let i = 0; i < closedLoops.length; i++) {
         const probe = closedLoops[i].points[0];
         let d = 0;
         for (let j = 0; j < i; j++) {
-          if (pointInPolygon(probe, closedLoops[j].points)) d++;
+          const b = closedLoopBoxes[j];
+          if (probe.x >= b.minX && probe.x <= b.maxX && probe.y >= b.minY && probe.y <= b.maxY) {
+            if (pointInPolygon(probe, closedLoops[j].points)) d++;
+          }
         }
         loopDepths[i] = d;
       }

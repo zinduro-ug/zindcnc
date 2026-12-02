@@ -9,7 +9,7 @@ import {
 
 interface CompositeOutput {
   lum: Float32Array;
-  rgb: Float32Array;
+  rgb: Float32Array | null;
   isColorImage: boolean;
 }
 
@@ -17,23 +17,19 @@ function compositeSource(source: RasterBuffer): CompositeOutput {
   const { width, height, data } = source;
   const n = width * height;
   const lum = new Float32Array(n);
-  const rgb = new Float32Array(n * 3);
   const minRgb = new Float32Array(n);
   let borderBright = 0;
   let borderTotal = 0;
   let chromaticCount = 0;
 
-  for (let i = 0, p = 0, c = 0; i < n; i++, p += 4, c += 3) {
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
     const a = data[p + 3] / 255;
     const r = data[p] * a + 255 * (1 - a);
     const g = data[p + 1] * a + 255 * (1 - a);
     const b = data[p + 2] * a + 255 * (1 - a);
-    rgb[c] = r;
-    rgb[c + 1] = g;
-    rgb[c + 2] = b;
 
-    const maxC = Math.max(r, g, b);
-    const minC = Math.min(r, g, b);
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
     if (maxC - minC > 48) chromaticCount++;
 
     const l = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -53,10 +49,22 @@ function compositeSource(source: RasterBuffer): CompositeOutput {
     }
   }
 
+  const isColorImage = chromaticCount / Math.max(1, n) >= 0.0015;
+  let rgb: Float32Array | null = null;
+  if (isColorImage) {
+    rgb = new Float32Array(n * 3);
+    for (let i = 0, p = 0, c = 0; i < n; i++, p += 4, c += 3) {
+      const a = data[p + 3] / 255;
+      rgb[c] = data[p] * a + 255 * (1 - a);
+      rgb[c + 1] = data[p + 1] * a + 255 * (1 - a);
+      rgb[c + 2] = data[p + 2] * a + 255 * (1 - a);
+    }
+  }
+
   return {
     lum,
     rgb,
-    isColorImage: chromaticCount / Math.max(1, n) >= 0.0015,
+    isColorImage,
   };
 }
 
@@ -852,6 +860,11 @@ function isSimple8Pixel(skel: Uint8Array, idx: number, width: number): boolean {
   return trans === 1;
 }
 
+const ridgeSkeletonCache = new WeakMap<
+  Uint8Array,
+  Array<{ edt: Float32Array; width: number; height: number; skel: Uint8Array }>
+>();
+
 /**
  * Distance-transform ridge-ordered homotopic thinning (bucketed priority queue).
  */
@@ -861,9 +874,23 @@ export function extractEdtRidgeSkeleton(
   width: number,
   height: number,
 ): Uint8Array {
+  const cached = ridgeSkeletonCache.get(binaryMask);
+  if (cached) {
+    for (const entry of cached) {
+      if (entry.edt === edt && entry.width === width && entry.height === height) {
+        return entry.skel;
+      }
+    }
+  }
+
   const skel = new Uint8Array(binaryMask.length);
   skel.set(binaryMask);
-  if (width < 3 || height < 3) return skel;
+  if (width < 3 || height < 3) {
+    const entries = ridgeSkeletonCache.get(binaryMask) ?? [];
+    entries.push({ edt, width, height, skel });
+    ridgeSkeletonCache.set(binaryMask, entries);
+    return skel;
+  }
 
   for (let x = 0; x < width; x++) {
     skel[x] = 0;
@@ -959,6 +986,9 @@ export function extractEdtRidgeSkeleton(
     }
   }
 
+  const entries = ridgeSkeletonCache.get(binaryMask) ?? [];
+  entries.push({ edt, width, height, skel });
+  ridgeSkeletonCache.set(binaryMask, entries);
   return skel;
 }
 
@@ -1022,11 +1052,11 @@ export function preprocessForCnc(
       ? bilateralSmoothFloat(rawGray, origW, origH, resolvedSmooth, 32)
       : rawGray;
   const smoothedOrigRgb =
-    isColorImage && resolvedSmooth > 0.05
-      ? bilateralSmoothRgbFloat(rawRgb, origW, origH, resolvedSmooth, 32)
-      : isColorImage
-        ? rawRgb
-        : null;
+    isColorImage && rawRgb !== null
+      ? resolvedSmooth > 0.05
+        ? bilateralSmoothRgbFloat(rawRgb, origW, origH, resolvedSmooth, 32)
+        : rawRgb
+      : null;
 
   let upscaleFactor = 1;
   let width = origW;

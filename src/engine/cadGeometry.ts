@@ -143,6 +143,192 @@ export function fitCircleTaubin(
 }
 
 /**
+ * Robust circle fit that tolerates localized chips or missing edge segments by finding
+ * the strongest 3-point perimeter consensus hypothesis and refitting Taubin on inliers only.
+ */
+export function fitRobustCircleWithInliers(
+  pts: Point[],
+): {
+  cx: number;
+  cy: number;
+  r: number;
+  maxError: number;
+  rmsError: number;
+  inlierMaxError: number;
+  inlierRmsError: number;
+  inlierRatio: number;
+  isChipped: boolean;
+} | null {
+  const full = fitCircleTaubin(pts);
+  if (!full || pts.length < 8) {
+    return full
+      ? {
+          ...full,
+          inlierMaxError: full.maxError,
+          inlierRmsError: full.rmsError,
+          inlierRatio: 1,
+          isChipped: false,
+        }
+      : null;
+  }
+
+  const cleanTol = Math.max(2.2, full.r * 0.065);
+  if (full.maxError <= cleanTol && full.rmsError <= Math.max(1.1, full.r * 0.03)) {
+    return {
+      ...full,
+      inlierMaxError: full.maxError,
+      inlierRmsError: full.rmsError,
+      inlierRatio: 1,
+      isChipped: false,
+    };
+  }
+
+  const n = pts.length;
+  // Resample closed loop uniformly by arc length so dense flat-cut raster edges don't skew vertex density
+  const cumLen = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    cumLen[i + 1] = cumLen[i] + Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  const totalPerim = cumLen[n];
+  const m = 48;
+  const candidates: Point[] = [];
+  if (totalPerim > 1e-4) {
+    let segIdx = 0;
+    for (let k = 0; k < m; k++) {
+      const target = (k / m) * totalPerim;
+      while (segIdx + 1 < n && cumLen[segIdx + 1] < target) segIdx++;
+      const sl = Math.max(1e-8, cumLen[segIdx + 1] - cumLen[segIdx]);
+      const t = Math.max(0, Math.min(1, (target - cumLen[segIdx]) / sl));
+      const a = pts[segIdx];
+      const b = pts[(segIdx + 1) % n];
+      candidates.push({ x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) });
+    }
+  } else {
+    candidates.push(...pts);
+  }
+  if (candidates.length < 8) {
+    return {
+      ...full,
+      inlierMaxError: full.maxError,
+      inlierRmsError: full.rmsError,
+      inlierRatio: 1,
+      isChipped: false,
+    };
+  }
+
+  let bestCx = full.cx;
+  let bestCy = full.cy;
+  let bestR = full.r;
+  let bestInlierCount = 0;
+  let bestScore = -1;
+
+  const stridePairs: Array<[number, number]> = [
+    [Math.max(2, Math.floor(m / 6)), Math.max(4, Math.floor(m / 3))],
+    [Math.max(3, Math.floor(m / 4)), Math.max(6, Math.floor(m / 2))],
+    [Math.max(2, Math.floor(m / 3)), Math.max(4, Math.floor((2 * m) / 3))],
+  ];
+
+  for (const [k1, k2] of stridePairs) {
+    for (let i = 0; i < m; i++) {
+      const a = candidates[i];
+      const b = candidates[(i + k1) % m];
+      const c = candidates[(i + k2) % m];
+      const d = 2 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+      if (Math.abs(d) < 1e-4) continue;
+      const a2 = a.x * a.x + a.y * a.y;
+      const b2 = b.x * b.x + b.y * b.y;
+      const c2 = c.x * c.x + c.y * c.y;
+      const cx = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
+      const cy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+      const r = Math.hypot(a.x - cx, a.y - cy);
+      if (!Number.isFinite(r) || r < 3 || r > full.r * 1.45) continue;
+
+      const tol = Math.max(1.8, Math.min(2.8, full.r * 0.06));
+      let inliers = 0;
+      let sqErr = 0;
+      for (let k = 0; k < m; k++) {
+        const e = Math.abs(Math.hypot(candidates[k].x - cx, candidates[k].y - cy) - r);
+        if (e <= tol) {
+          inliers++;
+          sqErr += e * e;
+        }
+      }
+      const rmsIn = inliers > 0 ? Math.sqrt(sqErr / inliers) : tol;
+      const score = inliers - rmsIn * 3.5;
+      if (inliers > bestInlierCount || (inliers === bestInlierCount && score > bestScore)) {
+        bestInlierCount = inliers;
+        bestScore = score;
+        bestCx = cx;
+        bestCy = cy;
+        bestR = r;
+      }
+    }
+  }
+
+  const initialTol = Math.max(1.8, Math.min(2.8, bestR * 0.06));
+  const inlierPts = candidates.filter(
+    (p) => Math.abs(Math.hypot(p.x - bestCx, p.y - bestCy) - bestR) <= initialTol,
+  );
+  const inlierRatio = inlierPts.length / candidates.length;
+  if (inlierRatio < 0.5 || inlierPts.length < 6) {
+    return {
+      ...full,
+      inlierMaxError: full.maxError,
+      inlierRmsError: full.rmsError,
+      inlierRatio,
+      isChipped: false,
+    };
+  }
+
+  let refit = fitCircleTaubin(inlierPts);
+  if (refit && refit.r >= 3) {
+    const trimTol = Math.max(1.8, Math.min(2.5, refit.r * 0.048));
+    const trimmedPts = inlierPts.filter(
+      (p) => Math.abs(Math.hypot(p.x - refit!.cx, p.y - refit!.cy) - refit!.r) <= trimTol,
+    );
+    if (trimmedPts.length >= 6 && trimmedPts.length >= inlierPts.length * 0.8) {
+      const refined = fitCircleTaubin(trimmedPts);
+      if (refined && refined.r >= 3) refit = refined;
+    }
+  }
+  if (!refit || refit.r < 3) {
+    return {
+      ...full,
+      inlierMaxError: full.maxError,
+      inlierRmsError: full.rmsError,
+      inlierRatio,
+      isChipped: false,
+    };
+  }
+
+  // Recompute error relative to the robust refit across uniform arc samples
+  let allMaxErr = 0;
+  let allSqErr = 0;
+  let finalInliers = 0;
+  const finalTol = Math.max(2.2, Math.min(3.0, refit.r * 0.065));
+  for (let i = 0; i < candidates.length; i++) {
+    const e = Math.abs(Math.hypot(candidates[i].x - refit.cx, candidates[i].y - refit.cy) - refit.r);
+    if (e > allMaxErr) allMaxErr = e;
+    allSqErr += e * e;
+    if (e <= finalTol) finalInliers++;
+  }
+
+  return {
+    cx: refit.cx,
+    cy: refit.cy,
+    r: refit.r,
+    maxError: allMaxErr,
+    rmsError: Math.sqrt(allSqErr / candidates.length),
+    inlierMaxError: refit.maxError,
+    inlierRmsError: refit.rmsError,
+    inlierRatio: finalInliers / candidates.length,
+    isChipped: true,
+  };
+}
+
+/**
  * Snap circular bore diameters within ±toleranceMm (default 0.15mm) to standard metric sizes.
  */
 export function snapMetricHoleDiameter(
@@ -2335,9 +2521,11 @@ function find1DPeriodPeak(profile: Float64Array, minLag: number): number | null 
   for (let i = 0; i < n; i++) mean += profile[i];
   mean /= n;
 
+  const centered = new Float64Array(n);
   let varSum = 0;
   for (let i = 0; i < n; i++) {
     const d = profile[i] - mean;
+    centered[i] = d;
     varSum += d * d;
   }
   if (varSum < 1e-6) return null;
@@ -2350,8 +2538,8 @@ function find1DPeriodPeak(profile: Float64Array, minLag: number): number | null 
     let denB = 0;
     const limit = n - lag;
     for (let i = 0; i < limit; i++) {
-      const a = profile[i] - mean;
-      const b = profile[i + lag] - mean;
+      const a = centered[i];
+      const b = centered[i + lag];
       num += a * b;
       denA += a * a;
       denB += b * b;
@@ -2378,8 +2566,31 @@ function find1DPeriodPeak(profile: Float64Array, minLag: number): number | null 
   return null;
 }
 
-function computeCellPairNcc(
-  mask: Uint8Array,
+function buildSoftMask(mask: Uint8Array, width: number, height: number): Float32Array {
+  const soft = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const rowM = y > 0 ? (y - 1) * width : row;
+    const rowP = y + 1 < height ? (y + 1) * width : row;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (mask[idx] > 0) {
+        soft[idx] = 1.0;
+      } else {
+        const xm = x > 0 ? x - 1 : x;
+        const xp = x + 1 < width ? x + 1 : x;
+        soft[idx] =
+          mask[row + xm] > 0 || mask[row + xp] > 0 || mask[rowM + x] > 0 || mask[rowP + x] > 0
+            ? 0.5
+            : 0.0;
+      }
+    }
+  }
+  return soft;
+}
+
+function computeCellPairNccFast(
+  softMask: Float32Array,
   width: number,
   height: number,
   ax0: number,
@@ -2389,65 +2600,63 @@ function computeCellPairNcc(
   cw: number,
   ch: number,
 ): number {
-  // 1px soft-occupancy helper prevents subpixel raster phase shifts on thin strokes from
-  // artificially penalizing true periodic matches while rejecting non-periodic geometry.
-  const softVal = (x: number, y: number): number => {
-    const idx = y * width + x;
-    if (mask[idx] > 0) return 1.0;
-    const xm = x > 0 ? idx - 1 : idx;
-    const xp = x + 1 < width ? idx + 1 : idx;
-    const ym = y > 0 ? idx - width : idx;
-    const yp = y + 1 < height ? idx + width : idx;
-    return mask[xm] > 0 || mask[xp] > 0 || mask[ym] > 0 || mask[yp] > 0 ? 0.5 : 0.0;
+  const stepX = cw > 140 ? 2 : 1;
+  const stepY = ch > 140 ? 2 : 1;
+
+  const evalShift = (sx: number, sy: number): number => {
+    let sumA = 0;
+    let sumB = 0;
+    let sumAA = 0;
+    let sumBB = 0;
+    let sumAB = 0;
+    let count = 0;
+    for (let y = 0; y < ch; y += stepY) {
+      const ay = ay0 + y;
+      const by = by0 + y + sy;
+      if (ay < 0 || ay >= height || by < 0 || by >= height) continue;
+      const aRow = ay * width;
+      const bRow = by * width;
+      for (let x = 0; x < cw; x += stepX) {
+        const ax = ax0 + x;
+        const bx = bx0 + x + sx;
+        if (ax < 0 || ax >= width || bx < 0 || bx >= width) continue;
+        const a = softMask[aRow + ax];
+        const b = softMask[bRow + bx];
+        sumA += a;
+        sumB += b;
+        sumAA += a * a;
+        sumBB += b * b;
+        sumAB += a * b;
+        count++;
+      }
+    }
+    if (count < 16) return -1;
+    const invN = 1 / count;
+    const num = sumAB - sumA * sumB * invN;
+    const denA = Math.max(0, sumAA - sumA * sumA * invN);
+    const denB = Math.max(0, sumBB - sumB * sumB * invN);
+    const den = Math.sqrt(denA * denB);
+    return den > 1e-8 ? num / den : 0;
   };
 
-  let bestNcc = -1;
+  let bestNcc = evalShift(0, 0);
+  if (bestNcc > 0.93) return bestNcc;
+
   for (let sy = -2; sy <= 2; sy++) {
     for (let sx = -2; sx <= 2; sx++) {
-      let sumA = 0;
-      let sumB = 0;
-      let count = 0;
-      for (let y = 0; y < ch; y++) {
-        const ay = ay0 + y;
-        const by = by0 + y + sy;
-        if (ay < 0 || ay >= height || by < 0 || by >= height) continue;
-        for (let x = 0; x < cw; x++) {
-          const ax = ax0 + x;
-          const bx = bx0 + x + sx;
-          if (ax < 0 || ax >= width || bx < 0 || bx >= width) continue;
-          sumA += softVal(ax, ay);
-          sumB += softVal(bx, by);
-          count++;
-        }
-      }
-      if (count < 16) continue;
-      const meanA = sumA / count;
-      const meanB = sumB / count;
-      let num = 0;
-      let denA = 0;
-      let denB = 0;
-      for (let y = 0; y < ch; y++) {
-        const ay = ay0 + y;
-        const by = by0 + y + sy;
-        if (ay < 0 || ay >= height || by < 0 || by >= height) continue;
-        for (let x = 0; x < cw; x++) {
-          const ax = ax0 + x;
-          const bx = bx0 + x + sx;
-          if (ax < 0 || ax >= width || bx < 0 || bx >= width) continue;
-          const da = softVal(ax, ay) - meanA;
-          const db = softVal(bx, by) - meanB;
-          num += da * db;
-          denA += da * da;
-          denB += db * db;
-        }
-      }
-      const den = Math.sqrt(denA * denB);
-      const ncc = den > 1e-8 ? num / den : 0;
+      if (sx === 0 && sy === 0) continue;
+      const ncc = evalShift(sx, sy);
       if (ncc > bestNcc) bestNcc = ncc;
+      if (bestNcc > 0.94) return bestNcc;
     }
   }
   return bestNcc;
 }
+
+const periodicGridCache = new WeakMap<
+  Uint8Array,
+  Array<{ width: number; height: number; scaleMm: number; result: PeriodicGridInfo | null }>
+>();
 
 /**
  * Detects 2D (>= 2x2) or 1D (>= 4x1 / 1x4) periodic repeating lattice grids on the
@@ -2459,13 +2668,34 @@ export function detectPeriodicGrid(
   height: number,
   scaleMm: number,
 ): PeriodicGridInfo | null {
+  const cachedList = periodicGridCache.get(binaryMask);
+  if (cachedList) {
+    for (const entry of cachedList) {
+      if (
+        entry.width === width &&
+        entry.height === height &&
+        Math.abs(entry.scaleMm - scaleMm) < 1e-6
+      ) {
+        return entry.result;
+      }
+    }
+  }
+
+  const saveCache = (result: PeriodicGridInfo | null): PeriodicGridInfo | null => {
+    const list = periodicGridCache.get(binaryMask) ?? [];
+    list.push({ width, height, scaleMm, result });
+    periodicGridCache.set(binaryMask, list);
+    return result;
+  };
+
   let minX = width;
   let maxX = -1;
   let minY = height;
   let maxY = -1;
-  for (let y = 0; y < height; y++) {
+  const bboxStep = width * height > 300_000 ? 2 : 1;
+  for (let y = 0; y < height; y += bboxStep) {
     const rowOff = y * width;
-    for (let x = 0; x < width; x++) {
+    for (let x = 0; x < width; x += bboxStep) {
       if (binaryMask[rowOff + x] > 0) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
@@ -2474,80 +2704,169 @@ export function detectPeriodicGrid(
       }
     }
   }
+  if (bboxStep > 1 && maxX >= minX) {
+    minX = Math.max(0, minX - bboxStep);
+    maxX = Math.min(width - 1, maxX + bboxStep);
+    minY = Math.max(0, minY - bboxStep);
+    maxY = Math.min(height - 1, maxY + bboxStep);
+    for (let y = minY; y <= Math.min(height - 1, minY + bboxStep * 2); y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        if (binaryMask[rowOff + x] > 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+        }
+      }
+    }
+    for (let y = Math.max(0, maxY - bboxStep * 2); y <= maxY; y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        if (binaryMask[rowOff + x] > 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
   const spanW = maxX - minX + 1;
   const spanH = maxY - minY + 1;
-  if (spanW < 40 || spanH < 40) return null;
+  if (spanW < 40 || spanH < 40) return saveCache(null);
+
+  // Downsample large bounding boxes into a compact <= 420px grid via max-pooling so 1px strokes stay intact
+  const ds = Math.max(1, Math.ceil(Math.max(spanW, spanH) / 420));
+  const workW = Math.max(1, Math.ceil(spanW / ds));
+  const workH = Math.max(1, Math.ceil(spanH / ds));
+  const workMask = new Uint8Array(workW * workH);
+
+  if (ds === 1) {
+    for (let wy = 0; wy < workH; wy++) {
+      const srcOff = (minY + wy) * width + minX;
+      const dstOff = wy * workW;
+      workMask.set(binaryMask.subarray(srcOff, srcOff + workW), dstOff);
+    }
+  } else {
+    for (let wy = 0; wy < workH; wy++) {
+      const sy0 = minY + wy * ds;
+      const sy1 = Math.min(maxY, sy0 + ds - 1);
+      const dstOff = wy * workW;
+      for (let wx = 0; wx < workW; wx++) {
+        const sx0 = minX + wx * ds;
+        const sx1 = Math.min(maxX, sx0 + ds - 1);
+        let hit = 0;
+        for (let sy = sy0; sy <= sy1 && !hit; sy++) {
+          const rowOff = sy * width;
+          for (let sx = sx0; sx <= sx1; sx++) {
+            if (binaryMask[rowOff + sx] > 0) {
+              hit = 1;
+              break;
+            }
+          }
+        }
+        workMask[dstOff + wx] = hit;
+      }
+    }
+  }
 
   const computeColBandPeak = (yFrac0: number, yFrac1: number, minPeriod: number): number | null => {
-    const y0 = minY + Math.round(spanH * yFrac0);
-    const y1 = minY + Math.round(spanH * yFrac1);
+    const y0 = Math.round((workH - 1) * yFrac0);
+    const y1 = Math.round((workH - 1) * yFrac1);
     const bh = Math.max(1, y1 - y0 + 1);
-    const proj = new Float64Array(spanW);
-    for (let x = minX; x <= maxX; x++) {
-      let sum = 0;
-      for (let y = y0; y <= y1; y++) {
-        if (binaryMask[y * width + x] > 0) sum++;
+    const proj = new Float64Array(workW);
+    for (let y = y0; y <= y1; y++) {
+      const rowOff = y * workW;
+      for (let x = 0; x < workW; x++) {
+        if (workMask[rowOff + x] > 0) proj[x]++;
       }
-      proj[x - minX] = sum / bh;
     }
+    const invBh = 1 / bh;
+    for (let x = 0; x < workW; x++) proj[x] *= invBh;
     return find1DPeriodPeak(proj, minPeriod);
   };
 
   const computeRowBandPeak = (xFrac0: number, xFrac1: number, minPeriod: number): number | null => {
-    const x0 = minX + Math.round(spanW * xFrac0);
-    const x1 = minX + Math.round(spanW * xFrac1);
+    const x0 = Math.round((workW - 1) * xFrac0);
+    const x1 = Math.round((workW - 1) * xFrac1);
     const bw = Math.max(1, x1 - x0 + 1);
-    const proj = new Float64Array(spanH);
-    for (let y = minY; y <= maxY; y++) {
+    const proj = new Float64Array(workH);
+    const invBw = 1 / bw;
+    for (let y = 0; y < workH; y++) {
       let sum = 0;
-      const rowOff = y * width;
+      const rowOff = y * workW;
       for (let x = x0; x <= x1; x++) {
-        if (binaryMask[rowOff + x] > 0) sum++;
+        if (workMask[rowOff + x] > 0) sum++;
       }
-      proj[y - minY] = sum / bw;
+      proj[y] = sum * invBw;
     }
     return find1DPeriodPeak(proj, minPeriod);
   };
 
-  const bandY0 = minY + Math.round(spanH * 0.08);
-  const bandY1 = maxY - Math.round(spanH * 0.08);
-  const bandX0 = minX + Math.round(spanW * 0.08);
-  const bandX1 = maxX - Math.round(spanW * 0.08);
+  const bandY0 = Math.round((workH - 1) * 0.08);
+  const bandY1 = (workH - 1) - Math.round((workH - 1) * 0.08);
+  const bandX0 = Math.round((workW - 1) * 0.08);
+  const bandX1 = (workW - 1) - Math.round((workW - 1) * 0.08);
   const bandH = Math.max(1, bandY1 - bandY0 + 1);
   const bandW = Math.max(1, bandX1 - bandX0 + 1);
 
-  const minPeriod = Math.max(12, Math.round(4.0 / Math.max(1e-5, scaleMm)));
-  let dxPx =
-    computeColBandPeak(0.08, 0.92, minPeriod) ??
-    computeColBandPeak(0.15, 0.25, minPeriod) ??
-    computeColBandPeak(0.75, 0.85, minPeriod);
-  let dyPx =
-    computeRowBandPeak(0.08, 0.92, minPeriod) ??
-    computeRowBandPeak(0.15, 0.25, minPeriod) ??
-    computeRowBandPeak(0.75, 0.85, minPeriod);
+  const minPeriodFull = Math.max(12, Math.round(4.0 / Math.max(1e-5, scaleMm)));
+  const minPeriodWork = Math.max(5, Math.round(minPeriodFull / ds));
+  const dxWork =
+    computeColBandPeak(0.08, 0.92, minPeriodWork) ??
+    computeColBandPeak(0.15, 0.25, minPeriodWork) ??
+    computeColBandPeak(0.75, 0.85, minPeriodWork);
+  const dyWork =
+    computeRowBandPeak(0.08, 0.92, minPeriodWork) ??
+    computeRowBandPeak(0.15, 0.25, minPeriodWork) ??
+    computeRowBandPeak(0.75, 0.85, minPeriodWork);
+
+  let dxPx: number | null = dxWork !== null ? dxWork * ds : null;
+  let dyPx: number | null = dyWork !== null ? dyWork * ds : null;
 
   let cols = 1;
   let rows = 1;
+  let softWorkMask: Float32Array | null = null;
+  const getSoft = () => {
+    if (!softWorkMask) softWorkMask = buildSoftMask(workMask, workW, workH);
+    return softWorkMask;
+  };
 
-  if (dxPx !== null) {
-    const estCols = Math.max(1, Math.round(spanW / dxPx));
+  const samplePairIndices = (kStart: number, kEnd: number): number[] => {
+    const count = kEnd - kStart;
+    if (count <= 5) {
+      const arr: number[] = [];
+      for (let k = kStart; k < kEnd; k++) arr.push(k);
+      return arr;
+    }
+    const chosen = new Set<number>();
+    for (let s = 0; s < 5; s++) {
+      chosen.add(kStart + Math.floor((s * (count - 1)) / 4));
+    }
+    return Array.from(chosen);
+  };
+
+  if (dxWork !== null && dxPx !== null) {
+    const estCols = Math.max(1, Math.round(workW / dxWork));
     if (estCols >= 2) {
-      const cw = Math.max(8, dxPx);
-      const cellX0 = minX + Math.round((spanW - estCols * dxPx) * 0.5);
+      const cw = Math.max(6, dxWork);
+      const cellX0 = Math.round((workW - estCols * dxWork) * 0.5);
       const kStart = estCols >= 4 ? 1 : 0;
       const kEnd = estCols >= 4 ? estCols - 2 : estCols - 1;
+      const ks = samplePairIndices(kStart, kEnd);
+      const soft = getSoft();
       const nccs: number[] = [];
-      for (let k = kStart; k < kEnd; k++) {
-        const ax = cellX0 + Math.round(k * dxPx);
-        const bx = cellX0 + Math.round((k + 1) * dxPx);
-        nccs.push(computeCellPairNcc(binaryMask, width, height, ax, bandY0, bx, bandY0, cw, bandH));
+      for (const k of ks) {
+        const ax = cellX0 + Math.round(k * dxWork);
+        const bx = cellX0 + Math.round((k + 1) * dxWork);
+        nccs.push(computeCellPairNccFast(soft, workW, workH, ax, bandY0, bx, bandY0, cw, bandH));
       }
       nccs.sort((a, b) => a - b);
       const medNcc = nccs[Math.floor(nccs.length / 2)] ?? 0;
       if (medNcc > 0.88) {
         cols = estCols;
         const refinedDx = spanW / cols;
-        if (Math.abs(refinedDx - dxPx) <= Math.max(4, dxPx * 0.06)) {
+        if (Math.abs(refinedDx - dxPx) <= Math.max(4 * ds, dxPx * 0.06)) {
           dxPx = refinedDx;
         }
       } else {
@@ -2558,25 +2877,27 @@ export function detectPeriodicGrid(
     }
   }
 
-  if (dyPx !== null) {
-    const estRows = Math.max(1, Math.round(spanH / dyPx));
+  if (dyWork !== null && dyPx !== null) {
+    const estRows = Math.max(1, Math.round(workH / dyWork));
     if (estRows >= 2) {
-      const ch = Math.max(8, dyPx);
-      const cellY0 = minY + Math.round((spanH - estRows * dyPx) * 0.5);
+      const ch = Math.max(6, dyWork);
+      const cellY0 = Math.round((workH - estRows * dyWork) * 0.5);
       const kStart = estRows >= 4 ? 1 : 0;
       const kEnd = estRows >= 4 ? estRows - 2 : estRows - 1;
+      const ks = samplePairIndices(kStart, kEnd);
+      const soft = getSoft();
       const nccs: number[] = [];
-      for (let k = kStart; k < kEnd; k++) {
-        const ay = cellY0 + Math.round(k * dyPx);
-        const by = cellY0 + Math.round((k + 1) * dyPx);
-        nccs.push(computeCellPairNcc(binaryMask, width, height, bandX0, ay, bandX0, by, bandW, ch));
+      for (const k of ks) {
+        const ay = cellY0 + Math.round(k * dyWork);
+        const by = cellY0 + Math.round((k + 1) * dyWork);
+        nccs.push(computeCellPairNccFast(soft, workW, workH, bandX0, ay, bandX0, by, bandW, ch));
       }
       nccs.sort((a, b) => a - b);
       const medNcc = nccs[Math.floor(nccs.length / 2)] ?? 0;
       if (medNcc > 0.88) {
         rows = estRows;
         const refinedDy = spanH / rows;
-        if (Math.abs(refinedDy - dyPx) <= Math.max(4, dyPx * 0.06)) {
+        if (Math.abs(refinedDy - dyPx) <= Math.max(4 * ds, dyPx * 0.06)) {
           dyPx = refinedDy;
         }
       } else {
@@ -2590,11 +2911,11 @@ export function detectPeriodicGrid(
   const valid2D = cols >= 2 && rows >= 2;
   const valid1DH = cols >= 4 && rows === 1;
   const valid1DV = rows >= 4 && cols === 1;
-  if (!valid2D && !valid1DH && !valid1DV) return null;
+  if (!valid2D && !valid1DH && !valid1DV) return saveCache(null);
 
   const finalDx = dxPx ?? spanW;
   const finalDy = dyPx ?? spanH;
-  return {
+  return saveCache({
     cols,
     rows,
     dxPx: finalDx,
@@ -2605,7 +2926,7 @@ export function detectPeriodicGrid(
     y0Px: minY,
     x1Px: maxX,
     y1Px: maxY,
-  };
+  });
 }
 
 function medianNumber(values: number[]): number {

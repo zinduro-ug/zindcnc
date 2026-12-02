@@ -54,6 +54,7 @@ import {
   SharpenMode,
   SourceRasterMetadata,
   SymmetryMode,
+  VectorizeOptions,
 } from '../engine/types';
 import {
   extractAnchorNodesFromDocument,
@@ -62,12 +63,19 @@ import {
 } from '../engine/vectorDocument';
 import { vectorizeCncRaster } from '../engine/vectorizer';
 import {
+  DEFAULT_PRE_CLEANUP_OPTIONS,
+  PreCleanupOptions,
+  PreCleanupResult,
+  runPreCleanupPipeline,
+} from '../engine/preCleanup';
+import {
   buildVectorForgePackData,
   generateVectorForgeFullPack,
   generateVectorForgeJobSheetPdfBytes,
   generateVectorForgePdfBytes,
   VectorForgePackSpecs,
 } from '../standalone/vectorForgePackBuilder';
+import type { WorkerRequest, WorkerResponse } from '../workers/vectorizeWorker';
 import { PreCleanupModal, PreCleanupModalMode } from './PreCleanupModal';
 import { ToolpathSimView } from './ToolpathSimView';
 
@@ -78,6 +86,8 @@ const STANDARD_FINISHES = [
   'Powder Coated Matte Black',
   'Flame-Polished Laser Edge',
 ];
+
+const MAX_UI_WORKING_RASTER_PX = 2200;
 
 interface VectorForgeWorkbenchProps {
   theme: 'light' | 'dark';
@@ -90,48 +100,72 @@ async function fileToRasterBuffer(file: File): Promise<{
   previewUrl: string;
   metadata: Partial<SourceRasterMetadata>;
 }> {
-  const arrayBuffer = await file.arrayBuffer();
-  const rawBytes = new Uint8Array(arrayBuffer);
-  const metadata = extractImageFileMetadata(rawBytes, file.name, file.type);
+  const headerSlice = await file.slice(0, 65536).arrayBuffer();
+  const metadata = extractImageFileMetadata(new Uint8Array(headerSlice), file.name, file.type);
+  metadata.fileSizeBytes = file.size;
 
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Failed to load raster file.'));
-    reader.readAsDataURL(new Blob([rawBytes], { type: file.type || 'image/png' }));
-  });
+  const previewUrl = URL.createObjectURL(file);
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Failed to decode uploaded image.'));
-    el.src = dataUrl;
-  });
+  let natW = 1;
+  let natH = 1;
+  let drawSource: CanvasImageSource;
+  let bitmapToClose: ImageBitmap | null = null;
 
-  // Preserve full native pixel dimensions without destructive downsampling
-  const w = Math.max(1, img.naturalWidth || img.width);
-  const h = Math.max(1, img.naturalHeight || img.height);
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not allocate native 2D canvas context for raster decode.');
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(file);
+    natW = Math.max(1, bitmap.width);
+    natH = Math.max(1, bitmap.height);
+    drawSource = bitmap;
+    bitmapToClose = bitmap;
+  } else {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode uploaded image.'));
+      el.src = previewUrl;
+    });
+    natW = Math.max(1, img.naturalWidth || img.width);
+    natH = Math.max(1, img.naturalHeight || img.height);
+    drawSource = img;
   }
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(img, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h);
-  return {
-    raster: { width: w, height: h, data: imgData.data },
-    previewUrl: dataUrl,
-    metadata: {
-      ...metadata,
-      originalWidth: w,
-      originalHeight: h,
-      aspectRatio: h > 0 ? w / h : 1,
-    },
-  };
+
+  try {
+    const longest = Math.max(natW, natH);
+    const scale = longest > MAX_UI_WORKING_RASTER_PX ? MAX_UI_WORKING_RASTER_PX / longest : 1;
+    const w = Math.max(1, Math.round(natW * scale));
+    const h = Math.max(1, Math.round(natH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not allocate 2D canvas context for raster decode.');
+    }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    if (scale < 1) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+    }
+    ctx.drawImage(drawSource, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    return {
+      raster: { width: w, height: h, data: imgData.data },
+      previewUrl,
+      metadata: {
+        ...metadata,
+        originalWidth: natW,
+        originalHeight: natH,
+        aspectRatio: natH > 0 ? natW / natH : 1,
+      },
+    };
+  } catch (err) {
+    URL.revokeObjectURL(previewUrl);
+    throw err;
+  } finally {
+    bitmapToClose?.close?.();
+  }
 }
 
 async function rasterBufferToPngBlob(raster: RasterBuffer): Promise<Blob> {
@@ -139,7 +173,9 @@ async function rasterBufferToPngBlob(raster: RasterBuffer): Promise<Blob> {
   canvas.width = Math.max(1, raster.width);
   canvas.height = Math.max(1, raster.height);
   const ctx = canvas.getContext('2d')!;
-  const imgData = new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height);
+  const safeCopy = new Uint8ClampedArray(raster.data.length);
+  safeCopy.set(raster.data);
+  const imgData = new ImageData(safeCopy, raster.width, raster.height);
   ctx.putImageData(imgData, 0, 0);
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((b) => {
@@ -149,28 +185,8 @@ async function rasterBufferToPngBlob(raster: RasterBuffer): Promise<Blob> {
   });
 }
 
-async function imageDataUrlToPngBytes(dataUrl: string): Promise<Uint8Array> {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Failed to encode reference PNG for PDF.'));
-    el.src = dataUrl;
-  });
-
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, img.naturalWidth || img.width);
-  canvas.height = Math.max(1, img.naturalHeight || img.height);
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((b) => {
-      if (b) resolve(b);
-      else reject(new Error('Canvas PNG export failed.'));
-    }, 'image/png');
-  });
+async function rasterBufferToPngBytes(raster: RasterBuffer): Promise<Uint8Array> {
+  const blob = await rasterBufferToPngBlob(raster);
   return new Uint8Array(await blob.arrayBuffer());
 }
 
@@ -180,18 +196,26 @@ export function VectorForgeWorkbench({
   onExitToTechDraw,
 }: VectorForgeWorkbenchProps) {
   const uploadRef = useRef<HTMLInputElement | null>(null);
+  const initialSampleRef = useRef<{ buffer: RasterBuffer; url: string } | null>(null);
+  if (!initialSampleRef.current) {
+    const buf = SAMPLE_FIXTURES[0].buildBuffer();
+    initialSampleRef.current = {
+      buffer: buf,
+      url: rasterBufferToDataUrl(buf),
+    };
+  }
 
   const [selectedSampleId, setSelectedSampleId] = useState<string>(SAMPLE_FIXTURES[0].id);
   const [sourceName, setSourceName] = useState<string>(SAMPLE_FIXTURES[0].name);
-  const [sourceRaster, setSourceRaster] = useState<RasterBuffer>(() => SAMPLE_FIXTURES[0].buildBuffer());
-  const [sourcePreviewUrl, setSourcePreviewUrl] = useState<string>(() =>
-    rasterBufferToDataUrl(SAMPLE_FIXTURES[0].buildBuffer()),
+  const [sourceRaster, setSourceRaster] = useState<RasterBuffer>(() => initialSampleRef.current!.buffer);
+  const [rasterKey, setRasterKey] = useState<string>(() => `sample:${SAMPLE_FIXTURES[0].id}`);
+  const [sourcePreviewUrl, setSourcePreviewUrl] = useState<string>(() => initialSampleRef.current!.url);
+  const [rawUneditedRaster, setRawUneditedRaster] = useState<RasterBuffer>(
+    () => initialSampleRef.current!.buffer,
   );
-  const [rawUneditedRaster, setRawUneditedRaster] = useState<RasterBuffer>(() =>
-    SAMPLE_FIXTURES[0].buildBuffer(),
-  );
-  const [rawUneditedPreviewUrl, setRawUneditedPreviewUrl] = useState<string>(() =>
-    rasterBufferToDataUrl(SAMPLE_FIXTURES[0].buildBuffer()),
+  const [rawRasterKey, setRawRasterKey] = useState<string>(() => `sample:${SAMPLE_FIXTURES[0].id}`);
+  const [rawUneditedPreviewUrl, setRawUneditedPreviewUrl] = useState<string>(
+    () => initialSampleRef.current!.url,
   );
 
   // Decoupled Pre-Cleanup Upload Handoff / Studio modal state
@@ -202,6 +226,7 @@ export function VectorForgeWorkbench({
   );
   const [pendingUpload, setPendingUpload] = useState<{
     fileName: string;
+    rasterKey: string;
     raster: RasterBuffer;
     previewUrl: string;
     metadata?: Partial<SourceRasterMetadata>;
@@ -248,6 +273,8 @@ export function VectorForgeWorkbench({
   const [contourFilter, setContourFilter] = useState<ContourFilterMode>('all');
   const [skipContourView, setSkipContourView] = useState<boolean>(false);
   const [normalizeRepeatedShapes, setNormalizeRepeatedShapes] = useState<boolean>(false);
+  const [enablePatternEngine, setEnablePatternEngine] = useState<boolean>(true);
+  const [disabledPatternGroupIds, setDisabledPatternGroupIds] = useState<string[]>([]);
   const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('none');
   const [sharpenMode, setSharpenMode] = useState<SharpenMode>('off');
 
@@ -303,49 +330,281 @@ export function VectorForgeWorkbench({
     [],
   );
 
-  const runVectorize = useCallback((): CncVectorResult | null => {
-    try {
-      setErrorMsg(null);
-      return vectorizeCncRaster(sourceRaster, Math.max(5, targetWidthMm), mode, undefined, {
-        angleSnap,
-        snapHoleDiameters,
-        autoGridSnap,
-        hollowStrokeDetection,
-        contourFilter,
-        skipContourView,
-        normalizeRepeatedShapes,
-        symmetryMode,
-        kerfMm,
-        minBridgeMm,
-        minHoleMm,
-        preserveNativeResolution: true,
-        sharpenMode,
-        sourceMetadata,
-      });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Vectorization error');
-      return null;
-    }
-  }, [
-    sourceRaster,
-    targetWidthMm,
-    mode,
-    angleSnap,
-    snapHoleDiameters,
-    autoGridSnap,
-    hollowStrokeDetection,
-    contourFilter,
-    skipContourView,
-    normalizeRepeatedShapes,
-    symmetryMode,
-    kerfMm,
-    minBridgeMm,
-    minHoleMm,
-    sharpenMode,
-    sourceMetadata,
-  ]);
+  const [result, setResult] = useState<CncVectorResult | null>(null);
+  const [isVectorizing, setIsVectorizing] = useState<boolean>(true);
 
-  const result = useMemo(() => runVectorize(), [runVectorize]);
+  const workerRef = useRef<Worker | null>(null);
+  const nextReqIdRef = useRef<number>(1);
+  const latestVecReqIdRef = useRef<number>(0);
+  const lastSentRasterKeyRef = useRef<string | null>(null);
+  const lastPreCleanupSentKeyRef = useRef<string | null>(null);
+  const lastWidthTriggeredRef = useRef<number>(targetWidthMm);
+  const pendingVecRetryRef = useRef<{
+    reqId: number;
+    rasterKey: string;
+    source: RasterBuffer;
+    targetWidthMm: number;
+    mode: EngineMode;
+    options: VectorizeOptions;
+  } | null>(null);
+  const precleanupPendingsRef = useRef<
+    Map<
+      number,
+      {
+        resolve: (res: PreCleanupResult) => void;
+        reject: (err: Error) => void;
+        rawRaster: RasterBuffer;
+        rawRasterKey: string;
+        options: PreCleanupOptions;
+      }
+    >
+  >(new Map());
+  const ownedBlobUrlsRef = useRef<Set<string>>(new Set());
+  const uploadSeqRef = useRef<number>(1);
+
+  const registerOwnedBlobUrl = useCallback((url: string) => {
+    if (url.startsWith('blob:')) {
+      ownedBlobUrlsRef.current.add(url);
+    }
+  }, []);
+
+  useEffect(() => {
+    const activeSet = new Set<string>([
+      sourcePreviewUrl,
+      rawUneditedPreviewUrl,
+      pendingUpload?.previewUrl ?? '',
+    ]);
+    for (const url of Array.from(ownedBlobUrlsRef.current)) {
+      if (!activeSet.has(url)) {
+        URL.revokeObjectURL(url);
+        ownedBlobUrlsRef.current.delete(url);
+      }
+    }
+  }, [sourcePreviewUrl, rawUneditedPreviewUrl, pendingUpload]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of ownedBlobUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      ownedBlobUrlsRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof Worker === 'undefined') return;
+    const worker = new Worker(new URL('../workers/vectorizeWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+    workerRef.current = worker;
+
+    worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
+      const msg = ev.data;
+      if (!msg) return;
+
+      if (msg.type === 'vectorize_result') {
+        if (msg.reqId !== latestVecReqIdRef.current) return;
+        pendingVecRetryRef.current = null;
+        setResult(msg.result);
+        setErrorMsg(null);
+        setIsVectorizing(false);
+        return;
+      }
+
+      if (msg.type === 'vectorize_error') {
+        if (msg.reqId !== latestVecReqIdRef.current) return;
+        if (msg.missingRasterCache && pendingVecRetryRef.current?.reqId === msg.reqId) {
+          const retry = pendingVecRetryRef.current;
+          pendingVecRetryRef.current = null;
+          lastSentRasterKeyRef.current = retry.rasterKey;
+          const retryPayload: WorkerRequest = {
+            type: 'vectorize',
+            reqId: retry.reqId,
+            rasterKey: retry.rasterKey,
+            source: retry.source,
+            targetWidthMm: retry.targetWidthMm,
+            mode: retry.mode,
+            options: retry.options,
+          };
+          worker.postMessage(retryPayload);
+          return;
+        }
+        pendingVecRetryRef.current = null;
+        setErrorMsg(msg.error || 'Vectorization error');
+        setIsVectorizing(false);
+        return;
+      }
+
+      if (msg.type === 'precleanup_result') {
+        const entry = precleanupPendingsRef.current.get(msg.reqId);
+        if (!entry) return;
+        precleanupPendingsRef.current.delete(msg.reqId);
+        entry.resolve(msg.result);
+        return;
+      }
+
+      if (msg.type === 'precleanup_error') {
+        const entry = precleanupPendingsRef.current.get(msg.reqId);
+        if (!entry) return;
+        if (msg.missingRasterCache) {
+          const retryReq: WorkerRequest = {
+            type: 'precleanup',
+            reqId: msg.reqId,
+            rawRasterKey: entry.rawRasterKey,
+            rawRaster: entry.rawRaster,
+            options: entry.options,
+          };
+          worker.postMessage(retryReq);
+          return;
+        }
+        precleanupPendingsRef.current.delete(msg.reqId);
+        entry.reject(new Error(msg.error || 'Pre-cleanup error'));
+      }
+    };
+
+    worker.onerror = (err) => {
+      setErrorMsg(err.message || 'Background vectorization worker failed.');
+      setIsVectorizing(false);
+    };
+
+    return () => {
+      for (const [, pending] of precleanupPendingsRef.current) {
+        pending.reject(new Error('Worker terminated'));
+      }
+      precleanupPendingsRef.current.clear();
+      worker.terminate();
+      workerRef.current = null;
+      lastSentRasterKeyRef.current = null;
+      lastPreCleanupSentKeyRef.current = null;
+    };
+  }, []);
+
+  const vectorizeOptions = useMemo<VectorizeOptions>(
+    () => ({
+      angleSnap,
+      snapHoleDiameters,
+      autoGridSnap,
+      hollowStrokeDetection,
+      contourFilter,
+      skipContourView,
+      normalizeRepeatedShapes,
+      enablePatternEngine,
+      disabledPatternGroupIds,
+      symmetryMode,
+      kerfMm,
+      minBridgeMm,
+      minHoleMm,
+      preserveNativeResolution: true,
+      sharpenMode,
+      sourceMetadata,
+    }),
+    [
+      angleSnap,
+      snapHoleDiameters,
+      autoGridSnap,
+      hollowStrokeDetection,
+      contourFilter,
+      skipContourView,
+      normalizeRepeatedShapes,
+      enablePatternEngine,
+      disabledPatternGroupIds,
+      symmetryMode,
+      kerfMm,
+      minBridgeMm,
+      minHoleMm,
+      sharpenMode,
+      sourceMetadata,
+    ],
+  );
+
+  useEffect(() => {
+    const safeWidth = Math.max(5, targetWidthMm);
+    const widthChangedOnly = lastWidthTriggeredRef.current !== safeWidth;
+    lastWidthTriggeredRef.current = safeWidth;
+    const debounceMs = widthChangedOnly && result ? 80 : 0;
+
+    setIsVectorizing(true);
+    const timer = window.setTimeout(() => {
+      const worker = workerRef.current;
+      if (!worker) {
+        try {
+          setErrorMsg(null);
+          const syncRes = vectorizeCncRaster(sourceRaster, safeWidth, mode, undefined, vectorizeOptions);
+          setResult(syncRes);
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : 'Vectorization error');
+        } finally {
+          setIsVectorizing(false);
+        }
+        return;
+      }
+
+      const reqId = nextReqIdRef.current++;
+      latestVecReqIdRef.current = reqId;
+      const needsSourceTransfer = lastSentRasterKeyRef.current !== rasterKey;
+      if (needsSourceTransfer) {
+        lastSentRasterKeyRef.current = rasterKey;
+      }
+      pendingVecRetryRef.current = {
+        reqId,
+        rasterKey,
+        source: sourceRaster,
+        targetWidthMm: safeWidth,
+        mode,
+        options: vectorizeOptions,
+      };
+      const payload: WorkerRequest = {
+        type: 'vectorize',
+        reqId,
+        rasterKey,
+        source: needsSourceTransfer ? sourceRaster : null,
+        targetWidthMm: safeWidth,
+        mode,
+        options: vectorizeOptions,
+      };
+      worker.postMessage(payload);
+    }, debounceMs);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [sourceRaster, rasterKey, targetWidthMm, mode, vectorizeOptions]);
+
+  const runPreCleanupAsync = useCallback(
+    (
+      rawRaster: RasterBuffer,
+      rawKey: string,
+      options: PreCleanupOptions = DEFAULT_PRE_CLEANUP_OPTIONS,
+    ): Promise<PreCleanupResult> => {
+      const worker = workerRef.current;
+      if (!worker) {
+        return Promise.resolve(runPreCleanupPipeline(rawRaster, options));
+      }
+      const reqId = nextReqIdRef.current++;
+      const needsSource = lastPreCleanupSentKeyRef.current !== rawKey;
+      if (needsSource) {
+        lastPreCleanupSentKeyRef.current = rawKey;
+      }
+      return new Promise<PreCleanupResult>((resolve, reject) => {
+        precleanupPendingsRef.current.set(reqId, {
+          resolve,
+          reject,
+          rawRaster,
+          rawRasterKey: rawKey,
+          options,
+        });
+        const payload: WorkerRequest = {
+          type: 'precleanup',
+          reqId,
+          rawRasterKey: rawKey,
+          rawRaster: needsSource ? rawRaster : null,
+          options,
+        };
+        worker.postMessage(payload);
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     if (result) {
@@ -470,11 +729,15 @@ export function VectorForgeWorkbench({
     setSourceName(sample.name);
     const buf = sample.buildBuffer();
     const url = rasterBufferToDataUrl(buf);
+    const key = `sample:${sample.id}`;
     setSourceRaster(buf);
+    setRasterKey(key);
     setSourcePreviewUrl(url);
     setRawUneditedRaster(buf);
+    setRawRasterKey(key);
     setRawUneditedPreviewUrl(url);
     setSourceMetadata(undefined);
+    setDisabledPatternGroupIds([]);
     setExportView('active');
   };
 
@@ -484,8 +747,11 @@ export function VectorForgeWorkbench({
     if (!file) return;
     try {
       const { raster, previewUrl, metadata } = await fileToRasterBuffer(file);
+      registerOwnedBlobUrl(previewUrl);
+      const nextKey = `upload:${uploadSeqRef.current++}:${file.name}:${raster.width}x${raster.height}`;
       setPendingUpload({
         fileName: file.name.replace(/\.[^.]+$/, ''),
+        rasterKey: nextKey,
         raster,
         previewUrl,
         metadata,
@@ -502,30 +768,39 @@ export function VectorForgeWorkbench({
       setSelectedSampleId('');
       setSourceName(pendingUpload.fileName);
       setSourceRaster(pendingUpload.raster);
+      setRasterKey(pendingUpload.rasterKey);
       setSourcePreviewUrl(pendingUpload.previewUrl);
       setRawUneditedRaster(pendingUpload.raster);
+      setRawRasterKey(pendingUpload.rasterKey);
       setRawUneditedPreviewUrl(pendingUpload.previewUrl);
       setSourceMetadata(pendingUpload.metadata);
       setPendingUpload(null);
     } else {
       setSourceRaster(rawUneditedRaster);
+      setRasterKey(rawRasterKey);
       setSourcePreviewUrl(rawUneditedPreviewUrl);
     }
+    setDisabledPatternGroupIds([]);
     setExportView('active');
     setCleanupModalOpen(false);
   };
 
   const handleSendCleanedFromModal = (cleanedRaster: RasterBuffer, cleanedPreviewUrl: string) => {
+    registerOwnedBlobUrl(cleanedPreviewUrl);
+    const cleanedKey = `cleaned:${uploadSeqRef.current++}:${cleanedRaster.width}x${cleanedRaster.height}`;
     if (pendingUpload) {
       setSelectedSampleId('');
       setSourceName(pendingUpload.fileName);
       setRawUneditedRaster(pendingUpload.raster);
+      setRawRasterKey(pendingUpload.rasterKey);
       setRawUneditedPreviewUrl(pendingUpload.previewUrl);
       setSourceMetadata(pendingUpload.metadata);
       setPendingUpload(null);
     }
     setSourceRaster(cleanedRaster);
+    setRasterKey(cleanedKey);
     setSourcePreviewUrl(cleanedPreviewUrl);
+    setDisabledPatternGroupIds([]);
     setExportView('active');
     setCleanupModalOpen(false);
   };
@@ -637,7 +912,7 @@ export function VectorForgeWorkbench({
     setPackingStatus('job');
     setErrorMsg(null);
     try {
-      const refBytes = await imageDataUrlToPngBytes(sourcePreviewUrl);
+      const refBytes = await rasterBufferToPngBytes(sourceRaster);
       const { pdfBytes, filename } = await generateVectorForgeJobSheetPdfBytes({
         sourceName,
         result,
@@ -661,7 +936,7 @@ export function VectorForgeWorkbench({
     setPackingStatus('pdf');
     setErrorMsg(null);
     try {
-      const refBytes = await imageDataUrlToPngBytes(sourcePreviewUrl);
+      const refBytes = await rasterBufferToPngBytes(sourceRaster);
       const { pdfBytes, filename } = await generateVectorForgePdfBytes({
         sourceName,
         result,
@@ -684,7 +959,7 @@ export function VectorForgeWorkbench({
     setPackingStatus('zip');
     setErrorMsg(null);
     try {
-      const refBytes = await imageDataUrlToPngBytes(sourcePreviewUrl);
+      const refBytes = await rasterBufferToPngBytes(sourceRaster);
       const { zipBlob, zipFilename } = await generateVectorForgeFullPack({
         sourceName,
         result,
@@ -1222,6 +1497,16 @@ export function VectorForgeWorkbench({
               />
               <span>Repeat Shape Snap</span>
             </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="vf-pattern-engine-toggle"
+                checked={enablePatternEngine}
+                onChange={(e) => setEnablePatternEngine(e.target.checked)}
+                className="accent-[#111827] dark:accent-[#F3F4F6]"
+              />
+              <span>Pattern Engine</span>
+            </label>
             <select
               aria-label="Contour filter"
               data-testid="vf-contour-filter"
@@ -1255,6 +1540,46 @@ export function VectorForgeWorkbench({
               <option value="auto">Sharpen: Auto (Blur-Only)</option>
               <option value="force">Sharpen: Force</option>
             </select>
+            {result?.regionalAnalysis?.patternGroups &&
+              result.regionalAnalysis.patternGroups.length > 0 && (
+                <div
+                  data-testid="vf-pattern-groups-controls"
+                  className="w-full flex flex-wrap items-center gap-2 pt-1.5 mt-1 border-t border-dashed border-[#E5E7EB] dark:border-[#232C3B]"
+                >
+                  <span className="font-mono text-[10px] text-[#6B7280] dark:text-[#9CA3AF]">
+                    PATTERN GROUPS:
+                  </span>
+                  {result.regionalAnalysis.patternGroups.map((pg) => {
+                    const isEnabled = !disabledPatternGroupIds.includes(pg.groupId);
+                    return (
+                      <label
+                        key={pg.groupId}
+                        className="inline-flex items-center gap-1.5 cursor-pointer px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`vf-pattern-group-toggle-${pg.groupId}`}
+                          checked={isEnabled}
+                          onChange={(e) => {
+                            const nextChecked = e.target.checked;
+                            setDisabledPatternGroupIds((prev) =>
+                              nextChecked
+                                ? prev.filter((id) => id !== pg.groupId)
+                                : prev.includes(pg.groupId)
+                                  ? prev
+                                  : [...prev, pg.groupId],
+                            );
+                          }}
+                          className="accent-[#111827] dark:accent-[#F3F4F6]"
+                        />
+                        <span className="font-mono text-[10.5px]">
+                          {pg.label} ({pg.instanceCount})
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
           </div>
 
           {/* Row 3: Operator Job Pack & Reference PDF Metadata */}
@@ -1497,7 +1822,46 @@ export function VectorForgeWorkbench({
       </div>
 
       {/* Main Workspace */}
-      <main className="flex-1 overflow-auto cad-stage-grid p-4 flex items-start justify-center">
+      <main className="relative flex-1 overflow-auto cad-stage-grid p-4 flex items-start justify-center">
+        {isVectorizing && (
+          <div
+            data-testid="vf-vectorizing-indicator"
+            className="fixed bottom-12 right-5 z-30 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] shadow-lg font-mono text-[11px] font-medium pointer-events-none"
+          >
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Vectorizing in background...</span>
+          </div>
+        )}
+
+        {!result && isVectorizing && (
+          <div className="w-full max-w-[1380px] grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
+              <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                <span className="truncate">SOURCE RASTER · {sourceName}</span>
+                <span className="tabular-nums">
+                  {sourceRaster.width}×{sourceRaster.height} px
+                </span>
+              </div>
+              <div className="flex-1 min-h-[420px] rounded-lg bg-[#FFFFFF] border border-[#E5E7EB] dark:border-[#232C3B] p-3 flex items-center justify-center">
+                <img
+                  src={sourcePreviewUrl}
+                  alt={sourceName}
+                  className="max-h-[460px] w-auto max-w-full object-contain"
+                />
+              </div>
+            </div>
+            <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
+              <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                <span>VECTOR OUTPUT · TRACING</span>
+              </div>
+              <div className="flex-1 min-h-[420px] rounded-lg bg-[#FFFFFF] dark:bg-[#0D121B] border border-[#E5E7EB] dark:border-[#232C3B] p-3 flex flex-col items-center justify-center gap-2 text-[#6B7280] dark:text-[#9CA3AF] font-mono text-[12px]">
+                <Loader2 className="w-5 h-5 animate-spin" />
+                <span>Extracting precision CAD geometry...</span>
+              </div>
+            </div>
+          </div>
+        )}
+
         {result && inspectTab === 'side_by_side' && (
           <div
             style={{ transform: `scale(${zoomPct / 100})`, transformOrigin: 'center center' }}
@@ -1840,6 +2204,38 @@ export function VectorForgeWorkbench({
                       ))}
                     </div>
                   )}
+                {result.regionalAnalysis.patternGroups &&
+                  result.regionalAnalysis.patternGroups.length > 0 && (
+                    <div
+                      data-testid="vf-pattern-groups-debug"
+                      className="mt-2.5 pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-col gap-1"
+                    >
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-[#9CA3AF]">
+                        Pattern Reconstruction ({result.regionalAnalysis.patternGroups.length} group
+                        {result.regionalAnalysis.patternGroups.length === 1 ? '' : 's'})
+                      </div>
+                      {result.regionalAnalysis.patternGroups.map((pg) => (
+                        <div
+                          key={pg.groupId}
+                          className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded bg-[#F7F7F8] dark:bg-[#0B0F17] border border-[#E5E7EB] dark:border-[#232C3B] text-[10.5px]"
+                        >
+                          <span className="text-[#111827] dark:text-[#F3F4F6]">
+                            <strong>{pg.label}</strong> · {pg.motifKind} · ex{' '}
+                            {pg.exemplarUnitId} ({pg.exemplarScore.toFixed(2)}) ·{' '}
+                            {pg.enabled ? 'Canonical Active' : 'Stage A Only'}
+                          </span>
+                          <span className="text-[#6B7280] dark:text-[#9CA3AF] tabular-nums">
+                            verified {pg.verifiedCount} · recovered {pg.recoveredCount} · variants{' '}
+                            {pg.variantCount}
+                            {pg.rotationalSymmetryOrder >= 4
+                              ? ` · rot-${pg.rotationalSymmetryOrder}`
+                              : ''}
+                            {pg.hasNestedSubMotifs ? ` · ${pg.nestedSubMotifCount} sub-motifs` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
               </details>
             )}
             {result?.sourceDiagnostic && (
@@ -1882,7 +2278,9 @@ export function VectorForgeWorkbench({
         mode={cleanupModalMode}
         fileName={pendingUpload ? pendingUpload.fileName : sourceName}
         rawRaster={pendingUpload ? pendingUpload.raster : rawUneditedRaster}
+        rawRasterKey={pendingUpload ? pendingUpload.rasterKey : rawRasterKey}
         rawPreviewUrl={pendingUpload ? pendingUpload.previewUrl : rawUneditedPreviewUrl}
+        runPreCleanupAsync={runPreCleanupAsync}
         onSendDirect={handleSendDirectFromModal}
         onSwitchToCleanup={() => setCleanupModalMode('cleanup')}
         onSendCleaned={handleSendCleanedFromModal}
